@@ -1,8 +1,10 @@
 """
-Sistemas Expertos - Identificador de conectores lógicos
-Texto -> Tokens -> Conectores -> Átomos -> Reglas -> Árbol semántico -> Modelos
+Sistemas Expertos - Motor de inferencia con conectores lógicos
+Texto -> Tokens -> Conectores -> Átomos -> Reglas -> Árbol semántico -> Inferencia
 Cada oración digitada se guarda en una tabla y en la base de conocimiento.
+Las oraciones que terminan en '?' son preguntas a la base de conocimiento.
 """
+import re
 import sys
 import string
 import textwrap
@@ -23,15 +25,32 @@ CONECTORES = {
     "negacion":             ("~", "Negación",             "~ p",   "no p"),
 }
 
-# Símbolo de cada tipo de nodo de la fórmula
+# Símbolo y conector de cada tipo de nodo de la fórmula
 SIMBOLOS = {"y": "∧", "o": "∨", "xor": "Δ", "cond": "⇒", "bicond": "↔"}
+NODO_A_CONECTOR = {"y": "conjuncion", "o": "disyuncion", "xor": "disyuncion_exclusiva",
+                   "cond": "condicional", "bicond": "bicondicional", "no": "negacion"}
 
-BICOND = ["si", "y", "solo", "si"]  # "si y solo si" son 4 palabras
+# Variantes que significan lo mismo: "e" es "y" (padre e hijo), "u" es "o" (siete u ocho)
+SINONIMOS = {"e": "y", "u": "o"}
+
+BICOND = ["si", "y", "solo", "si"]                  # "si y solo si" son 4 palabras
+SOLO_SI = ["solo", "si"]                            # "p solo si q"  =  p ⇒ q
+CONSECUENCIA = [["implica", "que"], ["implica"], ["entonces"],   # "p implica q" = p ⇒ q
+                ["por", "lo", "tanto"], ["por", "consiguiente"],
+                ["en", "consecuencia"], ["asi", "que"]]
+NEGACION_GLOBAL = [["no", "es", "cierto", "que"], ["no", "es", "verdad", "que"],
+                   ["es", "falso", "que"]]           # niegan todo lo que sigue
+PALABRAS_CLAVE = {"si", "no", "entonces", "solo", "y", "o", "es", "implica"}
+
 LETRAS = "pqrstuvwxyz"
 ANCHO_LINEA = 64
 
+# Comillas "…" o «…», paréntesis, comas o palabras
+PATRON_TOKEN = re.compile(r'"[^"]*"|“[^”]*”|«[^»]*»|[()\[\]]|[,;]|[^\s,;()\[\]"“”«»]+')
+PUNTUACION = string.punctuation + "¡¿…"
 
-# ─────────────────────────── TEXTO Y CONECTORES ───────────────────────────
+
+# ─────────────────────────── TEXTO ───────────────────────────
 
 def sin_acentos(texto):
     """Quita acentos solo para comparar (sí -> si, ó -> o)."""
@@ -39,51 +58,113 @@ def sin_acentos(texto):
                    if unicodedata.category(c) != "Mn")
 
 
+def clave(token):
+    """Forma de comparar un token: minúsculas, sin acentos y con sinónimos (e -> y)."""
+    k = sin_acentos(token.lower())
+    return SINONIMOS.get(k, k)
+
+
+def normalizar(frase):
+    """Forma de comparar átomos: 'El piso está mojado' == 'el piso esta mojado'."""
+    return " ".join(sin_acentos(frase.lower()).replace('"', " ").split())
+
+
+def es_grupo(token):
+    """Un texto entre comillas se toma tal cual como un solo átomo."""
+    return len(token) > 1 and token[0] == '"'
+
+
 def tokenizar(oracion):
-    """Convierte a minúsculas y separa por espacios (quitando signos de puntuación)."""
-    tokens = []
-    for palabra in oracion.lower().split():
-        palabra = palabra.strip(string.punctuation + "¡¿")
-        if palabra:
-            tokens.append(palabra)
-    return tokens
+    """Separa la oración en tokens (en minúsculas). Conserva comas y paréntesis,
+    y deja como un solo token el texto entre comillas y los nombres propios unidos
+    por 'y'/'o' (Juan y María). Devuelve (tokens, avisos)."""
+    crudos = []   # (texto original, tipo)
+    for m in PATRON_TOKEN.finditer(oracion):
+        t = m.group()
+        if t[0] in '"“«':
+            interior = t[1:-1].strip()
+            if interior:
+                crudos.append((interior, "grupo"))
+        elif t in "([":
+            crudos.append(("(", "parentesis"))
+        elif t in ")]":
+            crudos.append((")", "parentesis"))
+        elif t in ",;":
+            crudos.append((",", "coma"))
+        else:
+            palabra = t.strip(PUNTUACION)
+            if palabra:
+                crudos.append((palabra, "palabra"))
 
+    # Nombres propios: "Juan y María" es un solo sujeto. No aplica si todo
+    # está en mayúsculas, porque ahí no se distinguen los nombres.
+    revisar_nombres = not oracion.isupper()
 
-def detectar_conectores(tokens):
-    """Devuelve (conectores, avisos). Cada conector es (posición, texto, clave)."""
-    k = [sin_acentos(t) for t in tokens]
-    encontrados = []
-    avisos = []
+    def es_nombre(j):
+        return (revisar_nombres and j < len(crudos) and crudos[j][1] == "palabra"
+                and crudos[j][0][0].isupper() and clave(crudos[j][0]) not in PALABRAS_CLAVE)
 
-    exclusiva = bool(k) and k[0] == "o" and k.count("o") >= 2
-    o_vistas = 0
+    def es_union(j):
+        return j < len(crudos) and crudos[j][1] == "palabra" and clave(crudos[j][0]) in ("y", "o")
+
+    tokens, avisos = [], []
     i = 0
-    while i < len(k):
-        if k[i:i + 4] == BICOND:
-            encontrados.append((i, "si y solo si", "bicondicional"))
-            i += 4
+    while i < len(crudos):
+        if es_nombre(i) and es_union(i + 1) and es_nombre(i + 2):
+            grupo, j = [crudos[i][0]], i
+            while es_union(j + 1) and es_nombre(j + 2):
+                grupo += [crudos[j + 1][0], crudos[j + 2][0]]
+                j += 2
+            texto = " ".join(grupo)
+            tokens.append('"' + texto.lower() + '"')
+            avisos.append(f"«{texto}» se tomó como un solo sujeto (nombres propios). "
+                          "Si eran dos ideas, sepáralas con coma: «…, y …».")
+            i = j + 1
             continue
-        if k[i] == "si":
-            if "entonces" in k[i + 1:]:
-                encontrados.append((i, "si ... entonces", "condicional"))
-            else:
-                avisos.append("Hay un 'si' sin su 'entonces'.")
-        elif k[i] == "entonces":
-            if "si" not in k[:i]:
-                avisos.append("Hay un 'entonces' sin su 'si'.")
-        elif k[i] == "o":
-            if exclusiva and o_vistas < 2:
-                if o_vistas == 0:
-                    encontrados.append((i, "o ... o", "disyuncion_exclusiva"))
-            else:
-                encontrados.append((i, "o", "disyuncion"))
-            o_vistas += 1
-        elif k[i] == "y":
-            encontrados.append((i, "y", "conjuncion"))
-        elif k[i] == "no":
-            encontrados.append((i, "no", "negacion"))
+        texto, tipo = crudos[i]
+        tokens.append('"' + texto.lower() + '"' if tipo == "grupo" else texto.lower())
         i += 1
-    return encontrados, avisos
+    return tokens, avisos
+
+
+def mostrar_token(token):
+    return token[1:-1] if es_grupo(token) else token
+
+
+# ─────────────────────────── ÁTOMOS ───────────────────────────
+
+class Atomos:
+    """Átomos compartidos por todas las oraciones: misma frase = misma letra.
+    La comparación ignora mayúsculas y acentos."""
+
+    def __init__(self):
+        self.claves = {}   # frase normalizada -> letra
+        self.frases = {}   # letra -> frase como se escribió la primera vez
+
+    def letra(self, frase):
+        k = normalizar(frase)
+        if k not in self.claves:
+            n = len(self.claves)
+            letra = LETRAS[n] if n < len(LETRAS) else f"p{n}"
+            self.claves[k] = letra
+            self.frases[letra] = frase
+        return self.claves[k]
+
+    def copia(self):
+        c = Atomos()
+        c.claves, c.frases = dict(self.claves), dict(self.frases)
+        return c
+
+    def actualizar(self, otro):
+        self.claves, self.frases = dict(otro.claves), dict(otro.frases)
+
+    def items(self):
+        """Pares (letra, frase) en el orden en que aparecieron."""
+        return self.frases.items()
+
+    def clear(self):
+        self.claves.clear()
+        self.frases.clear()
 
 
 # ─────────────────────────── FÓRMULAS ───────────────────────────
@@ -91,59 +172,147 @@ def detectar_conectores(tokens):
 #   ("atomo", "p")         ("no", f)
 #   ("y" | "o" | "xor" | "cond" | "bicond", izquierda, derecha)
 
+def nivel_cero(tokens):
+    """Para cada token dice si está fuera de todo paréntesis."""
+    fuera, profundidad = [], 0
+    for t in tokens:
+        if t == "(":
+            fuera.append(False)
+            profundidad += 1
+        elif t == ")":
+            profundidad -= 1
+            if profundidad < 0:
+                raise ValueError("Hay un ')' que no tiene su '('.")
+            fuera.append(False)
+        else:
+            fuera.append(profundidad == 0)
+    if profundidad != 0:
+        raise ValueError("Hay un '(' que no se cerró.")
+    return fuera
+
+
+def quitar_bordes(tokens):
+    """Quita comas sueltas en los extremos y paréntesis que envuelven todo."""
+    while True:
+        while tokens and tokens[0] == ",":
+            tokens = tokens[1:]
+        while tokens and tokens[-1] == ",":
+            tokens = tokens[:-1]
+        if not tokens or tokens[0] != "(":
+            return tokens
+        profundidad, cierre = 0, None
+        for i, t in enumerate(tokens):
+            profundidad += (t == "(") - (t == ")")
+            if profundidad == 0:
+                cierre = i
+                break
+        if cierre != len(tokens) - 1:
+            return tokens      # no envuelve todo (o no se cerró: lo avisa nivel_cero)
+        tokens = tokens[1:-1]
+
+
 def parsear(tokens, atomos):
-    """Traduce los tokens a una fórmula (de menor a mayor precedencia:
-    ↔, ⇒, Δ, ∨, ∧, ~). 'atomos' es un diccionario frase -> letra que se
-    comparte entre todas las oraciones (misma frase = misma letra)."""
+    """Traduce los tokens a una fórmula. Orden (de menor a mayor precedencia):
+    ', y' / ', o'  →  es falso que  →  ↔  →  ⇒  →  Δ  →  ∨  →  ∧  →  ~.
+    Solo se buscan conectores fuera de paréntesis."""
+    tokens = quitar_bordes(tokens)
     if not tokens:
         raise ValueError("Falta una proposición a un lado de un conector.")
-    k = [sin_acentos(t) for t in tokens]
+    k = [clave(t) for t in tokens]
+    top = nivel_cero(tokens)
+    n = len(tokens)
 
-    # Bicondicional: p si y solo si q
-    for i in range(len(k) - 3):
-        if k[i:i + 4] == BICOND:
-            izq = parsear(tokens[:i], atomos)
-            der = parsear(tokens[i + 4:], atomos)
-            return ("bicond", izq, der)
+    def hay(i, frase):
+        m = len(frase)
+        return k[i:i + m] == frase and all(top[i:i + m])
 
-    # Condicional: si p entonces q
-    if k[0] == "si" and "entonces" in k:
-        j = k.index("entonces")
-        izq = parsear(tokens[1:j], atomos)
-        der = parsear(tokens[j + 1:], atomos)
-        return ("cond", izq, der)
+    def dividir(op, i, largo):
+        return (op, parsear(tokens[:i], atomos), parsear(tokens[i + largo:], atomos))
 
-    # Disyunción exclusiva: o p o q
-    if k[0] == "o" and "o" in k[1:]:
-        j = k.index("o", 1)
-        izq = parsear(tokens[1:j], atomos)
-        der = parsear(tokens[j + 1:], atomos)
-        return ("xor", izq, der)
+    # 0. Una coma antes de 'y'/'o' separa con más fuerza: "p o q, y r" = (p ∨ q) ∧ r
+    con_coma = [i for i in range(1, n) if top[i] and k[i - 1] == "," and k[i] in ("o", "y")]
+    if con_coma:
+        disy = [i for i in con_coma if k[i] == "o"]
+        i = disy[0] if disy else con_coma[0]
+        if k[i] == "o" and k[0] == "o":                      # o p, o q
+            return ("xor", parsear(tokens[1:i], atomos), parsear(tokens[i + 1:], atomos))
+        return dividir("o" if k[i] == "o" else "y", i, 1)
 
-    # Disyunción: p o q
-    if "o" in k:
-        j = k.index("o")
-        izq = parsear(tokens[:j], atomos)
-        der = parsear(tokens[j + 1:], atomos)
-        return ("o", izq, der)
+    # Negación de todo lo que sigue: "es falso que ...", "no es cierto que ..."
+    for frase in NEGACION_GLOBAL:
+        if hay(0, frase):
+            return ("no", parsear(tokens[len(frase):], atomos))
 
-    # Conjunción: p y q
-    if "y" in k:
-        j = k.index("y")
-        izq = parsear(tokens[:j], atomos)
-        der = parsear(tokens[j + 1:], atomos)
-        return ("y", izq, der)
+    # 1. Bicondicional: p si y solo si q
+    for i in range(n):
+        if hay(i, BICOND):
+            return dividir("bicond", i, 4)
 
-    # Negación: no p
+    # 2. p solo si q   =   p ⇒ q
+    for i in range(n):
+        if hay(i, SOLO_SI):
+            return dividir("cond", i, 2)
+
+    # 3. si p entonces q   |   si p, q
+    if k[0] == "si":
+        for separador in ("entonces", ","):
+            for j in range(1, n):
+                if top[j] and k[j] == separador:
+                    return ("cond", parsear(tokens[1:j], atomos),
+                            parsear(tokens[j + 1:], atomos))
+        raise ValueError("Después de «si …» falta «entonces» o una coma "
+                         "(ej.: si llueve, me mojo).")
+
+    # 4. q si p   =   p ⇒ q   (solo si antes del 'si' no hay 'y', 'o' ni coma,
+    #    y después no viene su propio 'entonces')
+    for i in range(1, n):
+        if top[i] and k[i] == "si":
+            antes = any(top[j] and k[j] in ("y", "o", ",") for j in range(i))
+            despues = any(top[j] and k[j] == "entonces" for j in range(i + 1, n))
+            if not antes and not despues:
+                return ("cond", parsear(tokens[i + 1:], atomos), parsear(tokens[:i], atomos))
+            break
+
+    # 5. p implica q  |  p entonces q  |  p, por lo tanto q   (= p ⇒ q)
+    for i in range(1, n):
+        if any(top[j] and k[j] == "si" for j in range(i)):
+            break                      # ese 'entonces' le pertenece a un 'si'
+        for frase in CONSECUENCIA:
+            if hay(i, frase):
+                return dividir("cond", i, len(frase))
+
+    # 6. Disyunción exclusiva: o p o q
+    if k[0] == "o":
+        for j in range(2, n):
+            if top[j] and k[j] == "o":
+                return ("xor", parsear(tokens[1:j], atomos), parsear(tokens[j + 1:], atomos))
+        raise ValueError("Una «o» al inicio necesita otra «o» (o p o q).")
+
+    # 7. Disyunción: p o q        8. Conjunción: p y q
+    for op in ("o", "y"):
+        for i in range(n):
+            if top[i] and k[i] == op:
+                return dividir(op, i, 1)
+
+    # 9. Negación al inicio: no p, no (p y q)
     if k[0] == "no":
         return ("no", parsear(tokens[1:], atomos))
 
-    # Átomo: proposición simple
-    frase = " ".join(tokens)
-    if frase not in atomos:
-        n = len(atomos)
-        atomos[frase] = LETRAS[n] if n < len(LETRAS) else f"p{n}"
-    return ("atomo", atomos[frase])
+    # 10. Átomo: proposición simple. Un 'no' dentro de la frase la niega:
+    #     "el piso no está mojado"  =  ~(el piso está mojado)
+    palabras = [t for t in tokens if t not in (",", "(", ")")]
+    claves = [clave(t) for t in palabras]
+    for palabra in ("si", "entonces"):
+        if palabra in claves:
+            raise ValueError(f"No se pudo interpretar «{palabra}» en "
+                             f"«{' '.join(map(mostrar_token, palabras))}». "
+                             "Usa paréntesis o comas para agrupar.")
+    negada = claves.count("no") % 2 == 1
+    resto = [t for t, c in zip(palabras, claves) if c != "no"]
+    if not resto:
+        raise ValueError("Hay un «no» sin proposición.")
+    atomo = ("atomo", atomos.letra(" ".join(mostrar_token(t) for t in resto)))
+    return ("no", atomo) if negada else atomo
 
 
 def formato(f, raiz=True):
@@ -154,6 +323,17 @@ def formato(f, raiz=True):
         return "~" + formato(f[1], False)
     texto = f"{formato(f[1], False)} {SIMBOLOS[f[0]]} {formato(f[2], False)}"
     return texto if raiz else f"({texto})"
+
+
+def conectores_en(f, lista=None):
+    """Conectores de la fórmula, empezando por el principal."""
+    if lista is None:
+        lista = []
+    if f[0] != "atomo":
+        lista.append(NODO_A_CONECTOR[f[0]])
+        for sub in f[1:]:
+            conectores_en(sub, lista)
+    return lista
 
 
 def neg(f):
@@ -181,6 +361,31 @@ def es_literal(f):
 def literal(f):
     """Un literal como (letra, valor): p -> ('p', True), ~p -> ('p', False)."""
     return (f[1], True) if f[0] == "atomo" else (f[1][1], False)
+
+
+def evaluar(f, valores):
+    """Valor de la fórmula con valores parciales: True, False o None (no se sabe)."""
+    if f[0] == "atomo":
+        return valores.get(f[1])
+    if f[0] == "no":
+        v = evaluar(f[1], valores)
+        return None if v is None else not v
+    a, b = evaluar(f[1], valores), evaluar(f[2], valores)
+    if f[0] == "y":
+        if a is False or b is False:
+            return False
+        return True if a and b else None
+    if f[0] == "o":
+        if a is True or b is True:
+            return True
+        return False if a is False and b is False else None
+    if f[0] == "cond":
+        if a is False or b is True:
+            return True
+        return False if a is True and b is False else None
+    if a is None or b is None:
+        return None
+    return a == b if f[0] == "bicond" else a != b
 
 
 # ─────────────────────────── ÁRBOL SEMÁNTICO (TABLEAU) ───────────────────────────
@@ -280,6 +485,15 @@ def modelos_de(formulas):
     return modelos
 
 
+def se_deduce(base, f):
+    """True si la base obliga a f, False si obliga a ~f, None si no se sabe."""
+    if not modelos_de(base + [neg(f)]):
+        return True
+    if not modelos_de(base + [f]):
+        return False
+    return None
+
+
 def condicion(modelo):
     """Texto tipo 'p=V, q=F' para un modelo."""
     if not modelo:
@@ -304,6 +518,60 @@ def dibujar_arbol(nodo, prefijo="  "):
         dibujar_arbol(hijo, prefijo + cont)
 
 
+# ─────────────────────────── INFERENCIA HACIA ADELANTE ───────────────────────────
+
+def nombre_regla(f, conocidos):
+    """Nombre de la regla de inferencia que se aplicó a la fórmula f."""
+    if es_literal(f):
+        return "Hecho"
+    if f[0] == "cond":
+        if evaluar(f[1], conocidos) is True:
+            return "Modus ponens"
+        if evaluar(f[2], conocidos) is False:
+            return "Modus tollens"
+        return "Condicional"
+    if f[0] == "o":
+        return "Silogismo disyuntivo"
+    if f[0] == "y":
+        return "Simplificación"
+    if f[0] == "bicond":
+        return "Bicondicional"
+    if f[0] == "xor":
+        return "Disyunción exclusiva"
+    return "Negación (De Morgan)"
+
+
+def encadenar(reglas):
+    """Encadenamiento hacia adelante: parte de los hechos y aplica las reglas
+    (modus ponens, modus tollens, silogismo disyuntivo...) hasta que ya no se
+    deduce nada nuevo. 'reglas' es una lista de (nombre, fórmula).
+    Devuelve (pasos, conocidos, regla_en_conflicto)."""
+    conocidos, pasos = {}, []
+    cambio = True
+    while cambio:
+        cambio = False
+        for nombre, f in reglas:
+            valor = evaluar(f, conocidos)
+            if valor is False:
+                return pasos, conocidos, nombre
+            if valor is True:
+                continue
+            for letra in atomos_en(f):
+                if letra in conocidos:
+                    continue
+                falla_v = evaluar(f, {**conocidos, letra: True}) is False
+                falla_f = evaluar(f, {**conocidos, letra: False}) is False
+                if falla_v and falla_f:
+                    return pasos, conocidos, nombre
+                if falla_v or falla_f:
+                    usados = {a: conocidos[a] for a in atomos_en(f) if a in conocidos}
+                    regla = nombre_regla(f, conocidos)
+                    conocidos[letra] = falla_f      # si con F falla, tiene que ser V
+                    pasos.append((nombre, f, usados, letra, conocidos[letra], regla))
+                    cambio = True
+    return pasos, conocidos, None
+
+
 # ─────────────────────────── PANTALLA ───────────────────────────
 
 def titulo(texto):
@@ -315,7 +583,7 @@ def titulo(texto):
 def mostrar_bienvenida():
     marco = "═" * (ANCHO_LINEA - 2)
     print("╔" + marco + "╗")
-    print("║" + "SISTEMAS EXPERTOS  ·  Conectores lógicos".center(ANCHO_LINEA - 2) + "║")
+    print("║" + "SISTEMAS EXPERTOS  ·  Motor de inferencia".center(ANCHO_LINEA - 2) + "║")
     print("╚" + marco + "╝")
     mostrar_ayuda()
 
@@ -324,17 +592,28 @@ def mostrar_ayuda():
     print()
     print(titulo("Instrucciones"))
     print("  1. Escribe una oración en lenguaje común y presiona Enter.")
-    print("  2. El programa la pasa a minúsculas y la separa por espacios.")
+    print("  2. El programa la pasa a minúsculas y la separa en tokens.")
     print("  3. Detecta conectores y átomos, y la agrega a la tabla.")
     print("  4. Escribe 'arbol' para construir el árbol semántico con")
     print("     todas las oraciones y ver qué es verdadero o falso.")
+    print("  5. Termina una oración con '?' para preguntarle a la base,")
+    print("     por ejemplo: ¿el piso está mojado?")
     print()
     print(titulo("Conectores reconocidos"))
     for simbolo, operacion, _, significado in CONECTORES.values():
         print(f"  {simbolo:<2} {operacion:<22} {significado}")
+    print("     También: e (= y), u (= o), q si p, p solo si q, p implica q,")
+    print("     p entonces q, p por lo tanto q, si p, q, es falso que p,")
+    print("     y un 'no' en medio: «el piso no está mojado».")
+    print()
+    print(titulo("Agrupar"))
+    print("  ( … )     agrupa:  no (llueve y hace frío)")
+    print("  , y  , o  separa con más fuerza:  llueve o nieva, y hace frío")
+    print("  \" … \"     texto literal, un solo átomo:  \"Juan y María\" llegan")
     print()
     print(titulo("Comandos"))
-    print("  arbol      → árbol semántico y valores de verdad")
+    print("  arbol      → árbol semántico, valores de verdad e inferencia")
+    print("  inferir    → solo el encadenamiento hacia adelante")
     print("  historial  → ver la tabla acumulada")
     print("  reiniciar  → borrar todas las oraciones")
     print("  ayuda      → ver estas instrucciones")
@@ -408,60 +687,65 @@ def imprimir_tabla(registros):
     print(borde("└", "┴", "┘"))
 
 
+def procesar_oracion(oracion, atomos, n):
+    """Analiza una oración (la número n) sin imprimir nada y devuelve su registro.
+    Lo usan tanto la consola como la interfaz gráfica."""
+    tokens, avisos = tokenizar(oracion)
+    reg = {"n": n, "oracion": oracion.strip(), "tokens": tokens, "avisos": avisos,
+           "ast": None, "error": None, "conectores": [], "atomos": [],
+           "clase": None, "verdaderas": [], "falsas": []}
+
+    # Los átomos son compartidos entre oraciones; si hay error no se guardan
+    copia = atomos.copia()
+    try:
+        ast = parsear(tokens, copia)
+    except ValueError as error:
+        reg["error"] = str(error)
+    else:
+        atomos.actualizar(copia)
+        reg["ast"] = ast
+        reg["conectores"] = conectores_en(ast)
+        reg["atomos"] = [(letra, atomos.frases[letra]) for letra in atomos_en(ast)]
+
+        # ¿La sentencia es verdadera o falsa? Se buscan las ramas abiertas de
+        # su árbol y del árbol de su negación.
+        reg["verdaderas"] = modelos_de([ast])
+        reg["falsas"] = modelos_de([neg(ast)])
+        if reg["verdaderas"] and reg["falsas"]:
+            reg["clase"] = "CONTINGENTE (puede ser verdadera o falsa)"
+        elif reg["verdaderas"]:
+            reg["clase"] = "TAUTOLOGÍA (siempre verdadera)"
+        else:
+            reg["clase"] = "CONTRADICCIÓN (siempre falsa)"
+
+    # Filas para la tabla (una por conector de la fórmula)
+    reg["filas"] = [CONECTORES[c][1:] for c in reg["conectores"]] \
+        or [("Proposición simple", "p", "sin conector")]
+    return reg
+
+
 def analizar(oracion, atomos, n):
     """Analiza una oración (la número n), la muestra y devuelve su registro."""
-    tokens = tokenizar(oracion)
-    conectores, avisos = detectar_conectores(tokens)
+    reg = procesar_oracion(oracion, atomos, n)
 
     print()
     print(titulo("Análisis"))
     print("  Minúsculas :", oracion.lower())
-    print("  Tokens     :", " | ".join(tokens))
-    print("  Conectores :", ", ".join(f"«{t}»" for _, t, _ in conectores) or "ninguno")
-
-    # Los átomos son compartidos entre oraciones; si hay error no se guardan
-    copia = dict(atomos)
-    ast = None
-    lista_atomos = []
-    try:
-        ast = parsear(tokens, copia)
-        atomos.clear()
-        atomos.update(copia)
-        inverso = {letra: frase for frase, letra in atomos.items()}
-        for letra in atomos_en(ast):
-            lista_atomos.append((letra, inverso[letra]))
-            print(f"  Átomo {letra:<3}  : {inverso[letra]}")
-        print("  Fórmula    :", formato(ast))
-
-        # ¿La sentencia es verdadera o falsa? Se buscan las ramas abiertas de
-        # su árbol y del árbol de su negación.
-        verdaderas = modelos_de([ast])
-        falsas = modelos_de([neg(ast)])
-        if verdaderas and falsas:
-            clase = "CONTINGENTE (puede ser verdadera o falsa)"
-        elif verdaderas:
-            clase = "TAUTOLOGÍA (siempre verdadera)"
-        else:
-            clase = "CONTRADICCIÓN (siempre falsa)"
-        print("  Valor lógico:", clase)
-        print("  Verdadera si:", " | ".join(condicion(m) for m in verdaderas) or "nunca")
-        print("  Falsa si    :", " | ".join(condicion(m) for m in falsas) or "nunca")
-    except ValueError as error:
-        print("  ⚠ No se pudo construir la fórmula:", error)
-
-    for aviso in avisos:
+    print("  Tokens     :", " | ".join(reg["tokens"]))
+    if reg["error"]:
+        print("  ⚠ No se pudo construir la fórmula:", reg["error"])
+    else:
+        print("  Conectores :", ", ".join(f"{CONECTORES[c][0]} {CONECTORES[c][1]}"
+                                         for c in reg["conectores"]) or "ninguno")
+        for letra, frase in reg["atomos"]:
+            print(f"  Átomo {letra:<3}  : {frase}")
+        print("  Fórmula    :", formato(reg["ast"]))
+        print("  Valor lógico:", reg["clase"])
+        print("  Verdadera si:", " | ".join(condicion(m) for m in reg["verdaderas"]) or "nunca")
+        print("  Falsa si    :", " | ".join(condicion(m) for m in reg["falsas"]) or "nunca")
+    for aviso in reg["avisos"]:
         print("  ⚠", aviso)
-
-    # Filas para la tabla (una por conector encontrado)
-    filas = []
-    for _, _, clave in conectores:
-        _, operacion, esquema, significado = CONECTORES[clave]
-        filas.append((operacion, esquema, significado))
-    if not filas:
-        filas.append(("Proposición simple", "p", "sin conector"))
-
-    return {"n": n, "oracion": oracion.strip(), "ast": ast,
-            "atomos": lista_atomos, "filas": filas}
+    return reg
 
 
 def mostrar_historial(registros):
@@ -474,13 +758,49 @@ def mostrar_historial(registros):
         print("  Aún no has digitado ninguna oración.")
 
 
+def base_valida(registros):
+    return [r for r in registros if r["ast"] is not None]
+
+
+def mostrar_inferencia(base, atomos):
+    """07 - Encadenamiento hacia adelante y conclusiones de cada átomo."""
+    print()
+    print(titulo("07 Inferencia (encadenamiento hacia adelante)"))
+    formulas = [r["ast"] for r in base]
+    pasos, conocidos, conflicto = encadenar([(f"R{r['n']}", r["ast"]) for r in base])
+
+    if not pasos:
+        print("  No hay hechos de los que partir: ninguna regla se pudo aplicar.")
+    for i, (nombre, f, usados, letra, valor, regla) in enumerate(pasos, start=1):
+        premisa = formato(f) + (f"  con {condicion(usados)}" if usados else "")
+        print(f"  Paso {i}: [{nombre}] {regla}: {premisa}")
+        print(f"          ⇒  {letra} = {'VERDADERO' if valor else 'FALSO'}"
+              f"   ({atomos.frases[letra]})")
+    if conflicto:
+        print(f"  ✗ {conflicto} ya no puede cumplirse con lo deducido: hay contradicción.")
+        return
+
+    print("\n  Conclusiones:")
+    filas = []
+    for letra, frase in atomos.items():
+        if letra in conocidos:
+            valor = ("VERDADERO" if conocidos[letra] else "FALSO") + " (deducido paso a paso)"
+        else:
+            r = se_deduce(formulas, ("atomo", letra))
+            if r is None:
+                valor = "no se puede deducir"
+            else:
+                valor = ("VERDADERO" if r else "FALSO") + " (por el árbol semántico)"
+        filas.append((letra, frase, valor))
+    tabla_simple(["Átomo", "Significado", "Valor"], filas)
+
+
 def mostrar_arbol(registros, atomos):
-    """Base de conocimiento -> árbol semántico -> resultado (modelos V/F)."""
-    base = [r for r in registros if r["ast"] is not None]
+    """Base de conocimiento -> árbol semántico -> resultado -> inferencia."""
+    base = base_valida(registros)
     if not base:
         print("\n  ⚠ Primero escribe al menos una oración válida.")
         return
-    inverso = {letra: frase for frase, letra in atomos.items()}
 
     # 04 - Base de conocimiento
     print()
@@ -490,7 +810,7 @@ def mostrar_arbol(registros, atomos):
         tipo = "HECHO" if es_literal(r["ast"]) else "REGLA"
         print(f"  R{r['n']:<2} {tipo:<6} {formato(r['ast']):<{ancho}}   «{r['oracion']}»")
     print("\n  Átomos:")
-    for frase, letra in atomos.items():
+    for letra, frase in atomos.items():
         print(f"    {letra} = {frase}")
 
     # 05 - Árbol semántico
@@ -524,7 +844,7 @@ def mostrar_arbol(registros, atomos):
     for i, modelo in enumerate(modelos, start=1):
         print(f"\n  Modelo {i} (rama abierta): todas las reglas se cumplen con")
         filas = []
-        for frase, letra in atomos.items():
+        for letra, frase in atomos.items():
             if letra in modelo:
                 valor = "VERDADERO" if modelo[letra] else "FALSO"
             else:
@@ -532,11 +852,62 @@ def mostrar_arbol(registros, atomos):
             filas.append((letra, frase, valor))
         tabla_simple(["Átomo", "Significado", "Valor"], filas)
 
+    # 07 - Inferencia
+    mostrar_inferencia(base, atomos)
+
+
+def comando_inferir(registros, atomos):
+    base = base_valida(registros)
+    if not base:
+        print("\n  ⚠ Primero escribe al menos una oración válida.")
+    elif not modelos_de([r["ast"] for r in base]):
+        print("\n  ✗ La base de conocimiento es inconsistente: no se puede inferir.")
+    else:
+        mostrar_inferencia(base, atomos)
+
+
+def es_pregunta(entrada):
+    return entrada.endswith("?") or entrada.startswith("¿")
+
+
+def consultar(pregunta, registros, atomos):
+    """Responde una pregunta con la base de conocimiento (no la agrega)."""
+    tokens, avisos = tokenizar(pregunta)
+    print()
+    print(titulo("Pregunta"))
+    copia = atomos.copia()   # los átomos nuevos de la pregunta no se guardan
+    try:
+        f = parsear(tokens, copia)
+    except ValueError as error:
+        print("  ⚠ No se pudo construir la fórmula:", error)
+        return
+    for aviso in avisos:
+        print("  ⚠", aviso)
+    for letra in atomos_en(f):
+        nuevo = "" if letra in atomos.frases else "   (no aparece en la base)"
+        print(f"  Átomo {letra:<3}  : {copia.frases[letra]}{nuevo}")
+    print("  Fórmula    :", formato(f))
+
+    base = [r["ast"] for r in base_valida(registros)]
+    if not base:
+        print("  ⚠ La base de conocimiento está vacía; escribe primero algunas oraciones.")
+        return
+    if not modelos_de(base):
+        print("  ✗ La base es inconsistente: de ella se deduce cualquier cosa.")
+        return
+    r = se_deduce(base, f)
+    if r is True:
+        print("  ✓ SÍ. Es VERDADERO: se deduce de la base de conocimiento.")
+    elif r is False:
+        print("  ✗ NO. Es FALSO: la base de conocimiento implica lo contrario.")
+    else:
+        print("  ? NO SE SABE: la base no alcanza para decidirlo (puede ser V o F).")
+
 
 def main():
     mostrar_bienvenida()
-    registros = []   # oraciones digitadas (tabla y base de conocimiento)
-    atomos = {}      # frase -> letra, compartido por todas las oraciones
+    registros = []      # oraciones digitadas (tabla y base de conocimiento)
+    atomos = Atomos()   # frase -> letra, compartido por todas las oraciones
 
     while True:
         try:
@@ -557,13 +928,19 @@ def main():
         if comando == "arbol":
             mostrar_arbol(registros, atomos)
             continue
+        if comando == "inferir":
+            comando_inferir(registros, atomos)
+            continue
         if comando == "reiniciar":
             registros.clear()
             atomos.clear()
             print("  ✓ Se borraron todas las oraciones y átomos.")
             continue
-        if not tokenizar(entrada):
+        if not tokenizar(entrada)[0]:
             print("  ⚠ Escribe una oración para analizar.")
+            continue
+        if es_pregunta(entrada):
+            consultar(entrada, registros, atomos)
             continue
 
         registros.append(analizar(entrada, atomos, len(registros) + 1))
