@@ -281,7 +281,8 @@ class Aplicacion(tk.Tk):
         sel = self.tabla.selection()
         if not sel:
             return
-        indice = int(self.tabla.item(sel[0], "values")[0] or 0) - 1
+        # Una oración compuesta ocupa varias filas: cualquiera de ellas la quita
+        indice = self._oracion_de.get(sel[0], -1)
         if 0 <= indice < len(self.oraciones):
             del self.oraciones[indice]
             self.refrescar()
@@ -300,11 +301,11 @@ class Aplicacion(tk.Tk):
 
     def _al_seleccionar(self, _evento=None):
         sel = self.tabla.selection()
-        if sel:
-            n = self.tabla.item(sel[0], "values")[0]
+        if sel and sel[0] in self._oracion_de:
+            reg = self.registros[self._oracion_de[sel[0]]]
             # Solo cambia el análisis si el usuario eligió otra oración
-            if n and int(n) != self._mostrada:
-                self.mostrar_analisis(self.registros[int(n) - 1])
+            if reg["n"] != self._mostrada:
+                self.mostrar_analisis(reg)
 
     # ─────────────────────────── ACTUALIZAR TODO ───────────────────────────
 
@@ -336,7 +337,8 @@ class Aplicacion(tk.Tk):
 
     def llenar_tabla(self):
         self.tabla.delete(*self.tabla.get_children())
-        self._fila_de = {}
+        self._fila_de = {}       # índice de oración -> posición de su primera fila
+        self._oracion_de = {}    # id de fila -> índice de su oración
         posicion = 0
         for i, reg in enumerate(self.registros):
             atomos = "; ".join(f"{l} = {f}" for l, f in reg["atomos"]) or "—"
@@ -350,7 +352,8 @@ class Aplicacion(tk.Tk):
                     valores = (reg["n"], reg["oracion"], atomos, operacion, esquema, significado)
                 else:
                     valores = ("", "", "", operacion, esquema, significado)
-                self.tabla.insert("", "end", values=valores, tags=etiquetas)
+                fila = self.tabla.insert("", "end", values=valores, tags=etiquetas)
+                self._oracion_de[fila] = i
                 posicion += 1
 
     def llenar_formulas(self):
@@ -520,7 +523,7 @@ class Aplicacion(tk.Tk):
                 c.create_text(x0 + relleno, y, anchor="nw", text=texto,
                               font=fuentes[tipo], fill=color)
                 y += alto_linea[tipo]
-            if not nodo.hijos and nodo is not self.raiz:
+            if not nodo.hijos:     # hoja (también la raíz si no se ramificó)
                 c.create_text(nodo._x, nodo._y + nodo._h + 4, anchor="n",
                               text=f"Rama {nodo.numero}", font=chica, fill=COLOR["tenue"])
 

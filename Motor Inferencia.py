@@ -829,6 +829,8 @@ def mostrar_arbol(registros, atomos):
         print(f"    · {nota}")
     if raiz.estado == "cerrada":
         print(f"    ✗ CERRADA ({raiz.detalle})")
+    elif raiz.estado == "abierta":      # solo hechos: la raíz misma es la rama
+        print("    ✓ ABIERTA")
     dibujar_arbol(raiz)
 
     # 06 - Resultado
@@ -943,7 +945,12 @@ def main():
             consultar(entrada, registros, atomos)
             continue
 
-        registros.append(analizar(entrada, atomos, len(registros) + 1))
+        reg = analizar(entrada, atomos, len(registros) + 1)
+        if reg["error"]:
+            # En la consola no hay forma de quitarla después: no se guarda
+            print("  La oración no se agregó; corrígela y vuelve a escribirla.")
+            continue
+        registros.append(reg)
         mostrar_historial(registros)
         print("\n  Tip: escribe 'arbol' para ver el árbol semántico.")
 
