@@ -16,10 +16,40 @@ Se puede usar de dos formas:
 | `requirements.txt` | Paquetes de voz |
 
 > **3er parcial** (rama `3er-parcial`): encadenamiento **hacia adelante** con el orden en
-> que se dispara cada regla, encadenamiento **hacia atrás** a partir de una META y
-> **interfaz de voz**. Ver [Extensiones del 3er parcial](#extensiones-del-3er-parcial).
+> que se dispara cada regla, encadenamiento **hacia atrás** a partir de una META e
+> **interfaz de voz**.
+>
+> - Guía rápida: [Cómo usar los dos encadenamientos y la voz](#guía-rápida-del-3er-parcial)
+> - Detalle: [Extensiones del 3er parcial](#extensiones-del-3er-parcial)
+> - 🎥 **Video de demostración:** _(pegar aquí el enlace del video)_
 
 ---
+
+## Instalación
+
+1. Instala **Python 3.8 o superior** desde [python.org](https://www.python.org/downloads/). Se probó con Python 3.15 en Windows 11.
+2. Descarga el proyecto en la rama del 3er parcial:
+
+```powershell
+git clone --branch 3er-parcial https://github.com/Vihappy/Motor-de-Inferencia.git
+cd Motor-de-Inferencia
+```
+
+3. Instala los paquetes de voz. Solo hacen falta para la voz; sin ellos todo lo demás funciona:
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+4. Ejecuta la interfaz gráfica:
+
+```powershell
+python Interfaz.py
+```
+
+> Si al pulsar **🎤 Dictar** aparece *"Faltan paquetes de voz"*, los paquetes se
+> instalaron en otro Python. Instálalos con el mismo `python` con el que abres el
+> programa (`python -m pip install -r requirements.txt`).
 
 ## Requisitos
 
@@ -102,9 +132,11 @@ Al escribir una oración y presionar **Enter**, la ventana muestra:
 - **Tabla de equivalencias:** cada oración con sus átomos, operación lógica, esquema y significado.
 - **Fórmulas (base de conocimiento)** y tabla de **átomos**.
 - **Árbol semántico** dibujado: ramas cerradas en rojo ✗ (con el motivo) y abiertas en verde ✓, numeradas. Tiene desplazamiento y botones **A− / A+** para el tamaño.
-- **Resultado:** total de ramas, abiertas y cerradas, y el veredicto. Pestañas de **Ramas** (camino y estado de cada una), **Modelos** (valores V/F por rama abierta) e **Inferencia paso a paso**.
-
-- Pestañas **Hacia adelante ⟶** (orden en que se dispara cada regla) y **Hacia atrás ⟵** (la meta con sus submetas).
+- **Resultado:** total de ramas, abiertas y cerradas, y el veredicto. Tiene cuatro pestañas:
+  - **Ramas:** camino y estado de cada una.
+  - **Modelos:** valores V/F de cada rama abierta.
+  - **Hacia adelante ⟶:** el orden en que se dispara cada regla.
+  - **Hacia atrás ⟵:** la meta con sus submetas.
 
 Botones: **Analizar**, **Demostrar meta ⟵** (toma lo escrito como meta aunque no lleve `?`), **🎤 Dictar**, la casilla **🔊 Responder en voz**, **Quitar seleccionada**, **Reiniciar** y **Cargar ejemplo**.
 
@@ -157,17 +189,64 @@ Raíz: R1: p ⇒ q | R2: p | R3: q ⇒ r | R4: p ∨ s
 
 Resultado: **4 ramas · 2 abiertas · 2 cerradas → SATISFACIBLE**
 
-Inferencia:
+Encadenamiento hacia adelante:
 
 ```
-Paso 1: [R2] Hecho: p                     ⇒ p = VERDADERO  (llueve)
-Paso 2: [R1] Modus ponens: p ⇒ q con p=V  ⇒ q = VERDADERO  (el piso está mojado)
-Paso 3: [R3] Modus ponens: q ⇒ r con q=V  ⇒ r = VERDADERO  (me resbalo)
+1. R2 se dispara porque es un hecho → p = V   [Hecho]          (llueve)
+2. R1 se dispara porque p es V → q = V        [Modus ponens]   (el piso está mojado)
+3. R3 se dispara porque q es V → r = V        [Modus ponens]   (me resbalo)
 ```
 
 Pregunta `¿me resbalo?` → **SÍ, es verdadero**. Si además se agrega `el piso no está mojado`, todas las ramas se cierran y la base queda **INCONSISTENTE**.
 
 ---
+
+## Guía rápida del 3er parcial
+
+Un ejemplo completo para probar todo. Pulsa **Reiniciar** y escribe cada línea (o díctala con **🎤 Dictar**):
+
+```
+si suena la alarma entonces me despierto
+si me despierto y hay transporte entonces llego a tiempo
+si llego a tiempo entonces voy a trabajar
+si llueve entonces no hay transporte
+suena la alarma
+hay transporte
+```
+
+**Encadenamiento hacia adelante.** Pestaña **Hacia adelante ⟶** (consola: `adelante`; voz: *"hacia adelante"*):
+
+```
+1. R5 se dispara porque es un hecho → p = V          [Hecho]          (suena la alarma)
+2. R6 se dispara porque es un hecho → r = V          [Hecho]          (hay transporte)
+3. R1 se dispara porque p es V → q = V               [Modus ponens]   (me despierto)
+4. R2 se dispara porque q es V y r es V → s = V      [Modus ponens]   (llego a tiempo)
+5. R3 se dispara porque s es V → t = V               [Modus ponens]   (voy a trabajar)
+6. R4 se dispara porque r es V → u = F               [Modus tollens]  (llueve)
+```
+
+**Encadenamiento hacia atrás.** Meta `¿voy a trabajar?` (voz: *"pregunta si voy a trabajar"*). Resultado en la pestaña **Hacia atrás ⟵**:
+
+```
+✓ t = V  (voy a trabajar)   ← R3: s ⇒ t   (submeta: s = V)
+   ✓ s = V  (llego a tiempo)   ← R2: (q ∧ r) ⇒ s   (submeta: q = V, r = V)
+      ✓ q = V  (me despierto)   ← R1: p ⇒ q   (submeta: p = V)
+         ✓ p = V  (suena la alarma)   ← R5: p   [HECHO]
+      ✓ r = V  (hay transporte)   ← R6: r   [HECHO]
+✓ SÍ. Es VERDADERO: se demuestra con una cadena de reglas.
+```
+
+| Meta | Escrita | Por voz | Respuesta |
+|---|---|---|---|
+| ¿Voy a trabajar? | `¿voy a trabajar?` | *"pregunta si voy a trabajar"* | **SÍ**: alarma → me despierto → (+ transporte) llego a tiempo → voy a trabajar |
+| ¿Llueve? | `¿llueve?` | *"pregunta si llueve"* | **NO**, por *modus tollens*: hay transporte, así que no llueve |
+| Meta compuesta | `¿me despierto y llego a tiempo?` | *"pregunta si me despierto y llego a tiempo"* | **SÍ**: demuestra las dos partes |
+
+**Voz.** Con **🔊 Responder en voz** activado, la respuesta se escucha, por ejemplo:
+
+> "Sí. Suena la alarma es un hecho; por la regla 1, me despierto; hay transporte es un hecho; por la regla 2, llego a tiempo; por la regla 3, voy a trabajar."
+
+**Contradicción.** Si agregas `llueve`, todas las ramas del árbol se cierran y la base queda **INCONSISTENTE**.
 
 ## Extensiones del 3er parcial
 
@@ -232,7 +311,13 @@ Respuesta hablada de una meta, de los hechos a la conclusión:
 > "Sí. Llueve es un hecho; por la regla 1, el piso está mojado; por la regla 3, me resbalo."
 
 Al hablar no se dicen comas, así que las reglas se dictan con **«entonces»**: `si llueve entonces me mojo`.
-Para preguntar se empieza con **«pregunta»**, porque en voz no hay signos `¿?`.
+Para preguntar se empieza con **«pregunta si …»**, porque en voz no hay signos `¿?`.
+
+Cómo funciona la voz por dentro:
+1. `sounddevice` graba el micrófono. Primero mide el ruido del cuarto y deja de grabar cuando te callas un segundo.
+2. `SpeechRecognition` envía el audio a Google (`es-MX`) y recibe el texto.
+3. `voz.interpretar_dictado()` decide si es una oración, una meta o un comando.
+4. El motor responde y `pyttsx3` lo lee con la voz de Windows en español.
 
 ## Limitaciones conocidas
 
