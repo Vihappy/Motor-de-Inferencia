@@ -9,6 +9,8 @@ Usa la lógica de 'Motor Inferencia.py' (debe estar en la misma carpeta).
 """
 import importlib.util
 import os
+import queue
+import threading
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
@@ -18,6 +20,12 @@ _RUTA_MOTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Motor In
 _spec = importlib.util.spec_from_file_location("motor_inferencia", _RUTA_MOTOR)
 motor = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(motor)
+
+# La voz es opcional: sin sus paquetes la ventana funciona igual
+try:
+    import voz
+except ImportError:
+    voz = None
 
 # Texto nítido en pantallas con escala (Windows)
 try:
@@ -63,6 +71,8 @@ class Aplicacion(tk.Tk):
         self.atomos = motor.Atomos()
         self.raiz = None
         self.tam_arbol = 10     # tamaño de letra del árbol (zoom)
+        self.escuchando = False
+        self.locutor = voz.Locutor() if voz else None
 
         self._estilos()
         self._construir()
@@ -98,12 +108,20 @@ class Aplicacion(tk.Tk):
 
         fila = ttk.Frame(self, padding=(12, 10, 12, 4))
         fila.pack(fill="x")
+        self._fila_entrada = fila
         ttk.Label(fila, text="Oración:", font=(FUENTE, 11, "bold")).pack(side="left")
         self.entrada = ttk.Entry(fila, font=(FUENTE, 12))
         self.entrada.pack(side="left", fill="x", expand=True, padx=8, ipady=3)
         self.entrada.bind("<Return>", lambda e: self.enviar())
         ttk.Button(fila, text="Analizar ⏎", style="Accion.TButton",
                    command=self.enviar).pack(side="left", padx=2)
+        ttk.Button(fila, text="Demostrar meta ⟵", command=self.enviar_meta
+                   ).pack(side="left", padx=2)
+        self.boton_voz = ttk.Button(fila, text="🎤 Dictar", command=self.dictar)
+        self.boton_voz.pack(side="left", padx=2)
+        self.hablar = tk.BooleanVar(value=voz is not None)
+        ttk.Checkbutton(fila, text="🔊 Responder en voz", variable=self.hablar
+                        ).pack(side="left", padx=(4, 8))
         ttk.Button(fila, text="Quitar seleccionada", command=self.quitar).pack(side="left", padx=2)
         ttk.Button(fila, text="Reiniciar", command=self.reiniciar).pack(side="left", padx=2)
         ttk.Button(fila, text="Cargar ejemplo", command=self.ejemplo).pack(side="left", padx=2)
@@ -111,8 +129,13 @@ class Aplicacion(tk.Tk):
         ayuda = ("Conectores:  y / e (∧)   ·   o / u (∨)   ·   o … o (Δ)   ·   si … entonces, "
                  "si p, q, q si p, p implica q (⇒)   ·   si y solo si (↔)   ·   no, es falso que (~)"
                  "      Agrupar:  ( … )   ,y  ,o   \"texto literal\"")
-        ttk.Label(self, text=ayuda, foreground=COLOR["tenue"], padding=(14, 0, 12, 6),
+        ttk.Label(self, text=ayuda, foreground=COLOR["tenue"], padding=(14, 0, 12, 0),
                   font=(FUENTE, 9)).pack(fill="x")
+        self.estado_voz = ttk.Label(
+            self, foreground=COLOR["aviso"], padding=(14, 0, 12, 6), font=(FUENTE, 9),
+            text="Voz: dicta una oración (las reglas con «si … entonces …»), «pregunta …» para "
+                 "una meta (ej. «pregunta si me resbalo»), «hacia adelante» o «reiniciar».")
+        self.estado_voz.pack(fill="x")
 
         principal = ttk.PanedWindow(self, orient="horizontal")
         principal.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -204,6 +227,7 @@ class Aplicacion(tk.Tk):
 
         pestanas = ttk.Notebook(marco)
         pestanas.pack(fill="both", expand=True)
+        self.pestanas = pestanas
         p = ttk.Frame(pestanas, padding=4)
         self.tabla_ramas = self._treeview(p, [("Rama", 50, "center"), ("Camino", 330, "w"),
                                               ("Estado", 90, "center"), ("Detalle", 200, "w")])
@@ -214,16 +238,43 @@ class Aplicacion(tk.Tk):
         self.marco_modelos = p
         self.tabla_modelos = None
         pestanas.add(p, text="Modelos (valores V/F)")
-        p = ttk.Frame(pestanas, padding=4)
-        self.inferencia = tk.Text(p, wrap="word", font=(FUENTE_FORMULA, 10), relief="flat",
-                                  bg="white", padx=8, pady=6)
-        self.inferencia.pack(fill="both", expand=True)
-        self.inferencia.tag_configure("etq", font=(FUENTE, 10, "bold"),
-                                      foreground=COLOR["encabezado"])
-        self.inferencia.tag_configure("v", foreground=COLOR["txt_abierta"])
-        self.inferencia.tag_configure("f", foreground=COLOR["txt_cerrada"])
-        pestanas.add(p, text="Inferencia paso a paso")
+        self.inferencia = self._texto(pestanas, "Hacia adelante ⟶")
+        self.pestana_adelante = pestanas.tabs()[-1]
+        self.atras = self._texto(pestanas, "Hacia atrás ⟵ (meta)")
+        self.pestana_atras = pestanas.tabs()[-1]
+        self._escribir(self.atras, [
+            ("Encadenamiento hacia atrás\n", "etq"),
+            ("Escribe una meta terminada en «?» (ej. ¿me resbalo?) o usa «Demostrar meta ⟵». "
+             "El sistema busca una regla que la concluya; lo que esa regla necesita se "
+             "vuelve una submeta, hasta llegar a los hechos.", "")])
         derecha.add(marco, weight=2)
+
+    def _texto(self, pestanas, titulo):
+        """Una pestaña con un cuadro de texto de solo lectura."""
+        p = ttk.Frame(pestanas, padding=4)
+        t = tk.Text(p, wrap="word", font=(FUENTE_FORMULA, 10), relief="flat",
+                    bg="white", padx=8, pady=6)
+        sy = ttk.Scrollbar(p, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sy.set)
+        sy.pack(side="right", fill="y")
+        t.pack(fill="both", expand=True)
+        t.tag_configure("etq", font=(FUENTE, 10, "bold"), foreground=COLOR["encabezado"])
+        t.tag_configure("v", foreground=COLOR["txt_abierta"])
+        t.tag_configure("f", foreground=COLOR["txt_cerrada"])
+        t.tag_configure("ok", foreground=COLOR["txt_abierta"])
+        t.tag_configure("falla", foreground=COLOR["txt_cerrada"])
+        t.tag_configure("info", foreground=COLOR["tenue"])
+        t.tag_configure("grande", font=(FUENTE, 11, "bold"))
+        pestanas.add(p, text=titulo)
+        return t
+
+    @staticmethod
+    def _escribir(t, partes):
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        for texto, tag in partes:
+            t.insert("end", texto, tag)
+        t.configure(state="disabled")
 
     def _repartir_paneles(self, _evento=None):
         """Tamaño inicial de los paneles: el árbol se lleva la mayor parte."""
@@ -265,17 +316,168 @@ class Aplicacion(tk.Tk):
 
     # ─────────────────────────── ACCIONES ───────────────────────────
 
-    def enviar(self):
-        texto = self.entrada.get().strip()
+    def enviar(self, texto=None, dictado=False):
+        """Procesa una oración o una pregunta (meta). Devuelve lo que se diría en voz."""
+        if texto is None:
+            texto = self.entrada.get().strip()
+            if motor.tokenizar(texto)[0]:
+                self.entrada.delete(0, "end")
         if not motor.tokenizar(texto)[0]:
             self._escribir_analisis([("Escribe una oración para analizar.", "aviso")])
-            return
-        self.entrada.delete(0, "end")
+            return None
         if motor.es_pregunta(texto):
-            self.preguntar(texto)
-            return
+            respuesta = self.preguntar(texto)
+            self._decir(respuesta)
+            return respuesta
         self.oraciones.append(texto)
         self.refrescar(seleccionar=len(self.oraciones) - 1)
+        reg = self.registros[-1]
+        if reg["error"] and dictado and "entonces" in reg["error"]:
+            # Al hablar no se dicen comas: hay que usar «entonces»
+            respuesta = ("No entendí dónde termina la condición. Al dictar una regla "
+                         "di «entonces», por ejemplo: si llueve entonces me mojo.")
+        elif reg["error"]:
+            respuesta = "No entendí la oración: " + reg["error"]
+        else:
+            tipo = "el hecho" if motor.es_literal(reg["ast"]) else "la regla"
+            respuesta = f"Agregué {tipo} R{reg['n']}: {reg['oracion']}."
+        if dictado:                       # al escribir no hace falta repetirlo en voz
+            self._decir(respuesta)
+        return respuesta
+
+    def enviar_meta(self):
+        """El texto de la entrada se toma como META aunque no lleve '?'."""
+        texto = self.entrada.get().strip().rstrip("?")
+        if not motor.tokenizar(texto)[0]:
+            self._escribir_analisis([("Escribe la meta que quieres demostrar, "
+                                      "por ejemplo: me resbalo", "aviso")])
+            return
+        self.entrada.delete(0, "end")
+        self.enviar(texto + "?")
+
+    # ─────────────────────────── VOZ ───────────────────────────
+
+    def _decir(self, texto):
+        if texto and self.locutor and self.hablar.get():
+            self.locutor.decir(texto)
+
+    def _aviso_voz(self, texto, color=None):
+        self.estado_voz.configure(text=texto, foreground=color or COLOR["aviso"])
+
+    def dictar(self):
+        if self.escuchando:
+            return
+        if voz is None:
+            self._aviso_voz("⚠ No se encontró voz.py junto a Interfaz.py.", COLOR["txt_cerrada"])
+            return
+        self._aviso_voz("Preparando el micrófono…")
+        self.update_idletasks()
+        ok, motivo = voz.disponible()
+        if not ok:
+            self._aviso_voz("⚠ " + motivo.replace("\n", " "), COLOR["txt_cerrada"])
+            return
+        self.escuchando = True
+        self.boton_voz.configure(text="🎤 Escuchando…")
+        self._aviso_voz("🎤 Habla ahora…  (las reglas con «si … entonces …»; "
+                        "para una meta di «pregunta si …»)")
+        self._mostrar_banner("🎤  HABLA AHORA…", "#c0392b")
+        self._cola_voz = queue.Queue()
+        threading.Thread(target=self._escuchar_en_hilo, args=(self._cola_voz,),
+                         daemon=True).start()
+        self.after(60, self._revisar_voz)
+
+    def _escuchar_en_hilo(self, cola):
+        """Graba y reconoce en otro hilo. tkinter no se puede tocar desde aquí:
+        todo se manda por la cola y la ventana lo lee en _revisar_voz."""
+        try:
+            texto = voz.escuchar(al_oir=lambda: cola.put(("oir", None)),
+                                 al_nivel=lambda n: cola.put(("nivel", n)))
+            cola.put(("texto", texto))
+        except voz.ErrorVoz as error:
+            cola.put(("error", str(error)))
+        except Exception as error:              # nunca dejar el botón trabado
+            cola.put(("error", f"Error de voz: {error}"))
+
+    def _revisar_voz(self):
+        """Lee los mensajes del hilo de voz (se llama solo cada 60 ms)."""
+        fin = None
+        nivel = None
+        try:
+            while True:
+                tipo, dato = self._cola_voz.get_nowait()
+                if tipo == "nivel":
+                    nivel = dato
+                elif tipo == "oir":
+                    self._mostrar_banner("🎤  TE ESCUCHO…  (calla para terminar)", "#2e8b57")
+                else:
+                    fin = (tipo, dato)
+                    break
+        except queue.Empty:
+            pass
+        if nivel is not None:
+            self._medidor(nivel)
+        if fin is None:
+            self.after(60, self._revisar_voz)
+        elif fin[0] == "texto":
+            self._al_dictar(fin[1], None)
+        else:
+            self._al_dictar(None, fin[1])
+
+    def _mostrar_banner(self, texto, color):
+        if not hasattr(self, "banner"):
+            self.banner = tk.Frame(self, bg=color)
+            self.banner_txt = tk.Label(self.banner, font=(FUENTE, 14, "bold"), fg="white")
+            self.banner_txt.pack(side="left", padx=14, pady=6)
+            self.banner_nivel = tk.Canvas(self.banner, width=240, height=16, bg="white",
+                                          highlightthickness=0)
+            self.banner_nivel.pack(side="left", padx=10)
+        self.banner.configure(bg=color)
+        self.banner_txt.configure(text=texto, bg=color)
+        if not self.banner.winfo_ismapped():
+            self.banner.pack(fill="x", padx=12, pady=(0, 4), after=self._fila_entrada)
+            self._medidor(0)
+
+    def _medidor(self, nivel):
+        c = self.banner_nivel
+        c.delete("all")
+        ancho = int(c.cget("width")) * max(0.0, min(1.0, nivel))
+        c.create_rectangle(0, 0, ancho, 16, fill="#2e8b57" if nivel > 0.17 else "#9aa5b8",
+                           width=0)
+
+    def _ocultar_banner(self):
+        if hasattr(self, "banner"):
+            self.banner.pack_forget()
+
+    def _al_dictar(self, texto, error):
+        self.escuchando = False
+        self._ocultar_banner()
+        self.boton_voz.configure(text="🎤 Dictar")
+        if error:
+            self._aviso_voz("⚠ " + error, COLOR["txt_cerrada"])
+            self._decir(error.split("(")[0])
+            return
+        tipo, contenido = voz.interpretar_dictado(texto, self.atomos.frases.values())
+        nombres = {"oracion": "oración", "pregunta": "meta", "comando": "comando"}
+        self._aviso_voz(f"🗣 Entendí: «{texto}»   →   {nombres[tipo]}"
+                        + (f": {contenido}" if tipo != "oracion" else ""), COLOR["encabezado"])
+        if tipo == "comando":
+            self._comando_voz(contenido)
+        else:
+            self.enviar(contenido, dictado=True)
+
+    def _comando_voz(self, comando):
+        if comando == "adelante":
+            self.pestanas.select(self.pestana_adelante)
+            reglas = [(f"R{r['n']}", r["ast"]) for r in self.base]
+            self._decir(motor.resumen_adelante_hablado(reglas, self.atomos) if reglas
+                        else "Primero dime al menos una oración.")
+        elif comando == "arbol":
+            self._decir(self.lbl_veredicto.cget("text") or "Todavía no hay árbol.")
+        elif comando == "reiniciar":
+            self.reiniciar()
+            self._decir("Borré todas las oraciones.")
+        else:                                   # historial, ayuda
+            self._decir(f"Hay {len(self.oraciones)} oraciones en la base.")
 
     def quitar(self):
         sel = self.tabla.selection()
@@ -403,35 +605,52 @@ class Aplicacion(tk.Tk):
         self._mostrada = None    # al volver a hacer clic en una oración se muestra
         tokens, avisos = motor.tokenizar(texto)
         copia = self.atomos.copia()
-        p = [("Pregunta:  ", "etq"), (texto + "\n", "")]
+        p = [("Meta (pregunta):  ", "etq"), (texto + "\n", "")]
         try:
             f = motor.parsear(tokens, copia)
         except ValueError as error:
             p.append(("⚠ No se pudo construir la fórmula: " + str(error), "error"))
             self._escribir_analisis(p)
-            return
+            return "No entendí la pregunta: " + str(error)
         nuevos = [l for l in motor.atomos_en(f) if l not in self.atomos.frases]
         p += [("Fórmula:  ", "etq"), (motor.formato(f) + "\n", "formula"),
               ("Átomos:  ", "etq"),
               ("   ".join(f"{l} = {copia.frases[l]}" + (" (no está en la base)" if l in nuevos
                                                         else "")
                           for l in motor.atomos_en(f)) + "\n\n", "")]
-        formulas = [r["ast"] for r in self.base]
-        if not formulas:
-            p.append(("La base de conocimiento está vacía; agrega oraciones primero.", "aviso"))
-        elif not motor.modelos_de(formulas):
-            p.append(("✗ La base es inconsistente: de ella se deduce cualquier cosa.", "no"))
-        else:
-            r = motor.se_deduce(formulas, f)
-            if r is True:
-                p.append(("✓ SÍ — es VERDADERO: se deduce de la base de conocimiento.", "si"))
-            elif r is False:
-                p.append(("✗ NO — es FALSO: la base implica lo contrario.", "no"))
-            else:
-                p.append(("? NO SE SABE — la base no alcanza para decidirlo.", "nose"))
+        reglas = [(f"R{r['n']}", r["ast"]) for r in self.base]
+        resultado = motor.responder(reglas, f)
+        estilo = {"si": "si", "casos_si": "si", "no": "no", "casos_no": "no",
+                  "inconsistente": "no"}.get(resultado["estado"], "nose")
+        marca = {"si": "✓ ", "no": "✗ "}.get(estilo, "? ")
+        p.append((marca + resultado["texto"], estilo))
+        if resultado["arbol"] is not None:
+            p.append(("\nLa cadena de reglas está en la pestaña «Hacia atrás».", "etq"))
         for aviso in avisos:
             p.append(("\n⚠ " + aviso, "aviso"))
         self._escribir_analisis(p)
+        self.llenar_atras(texto, f, resultado, copia)
+        return motor.respuesta_hablada(resultado, f, copia)
+
+    def llenar_atras(self, pregunta, meta, resultado, atomos):
+        """Pestaña «Hacia atrás»: la meta, sus submetas y las reglas que la justifican."""
+        p = [("Meta:  ", "etq"), (f"{pregunta}   ", ""), (motor.formato(meta) + "\n\n", "grande")]
+        if resultado["arbol"] is None:
+            p.append((resultado["texto"], "falla"))
+        else:
+            p.append(("Se busca una regla que concluya la meta; lo que esa regla necesita "
+                      "se vuelve una submeta, hasta llegar a los hechos.\n\n", "info"))
+            for nivel, texto, estado in motor.lineas_demostracion(resultado["arbol"], atomos):
+                p.append(("      " * nivel + texto + "\n", estado))
+            if resultado["contrario"] is not None:
+                p.append(("\nEn cambio, lo contrario sí se demuestra:\n\n", "etq"))
+                for nivel, texto, estado in motor.lineas_demostracion(resultado["contrario"],
+                                                                      atomos):
+                    p.append(("      " * nivel + texto + "\n", estado))
+            color = {"si": "ok", "casos_si": "ok", "no": "falla", "casos_no": "falla"}
+            p.append(("\n" + resultado["texto"], color.get(resultado["estado"], "info")))
+        self._escribir(self.atras, p)
+        self.pestanas.select(self.pestana_atras)
 
     # ─────────────────────────── ÁRBOL SEMÁNTICO ───────────────────────────
 
@@ -604,13 +823,22 @@ class Aplicacion(tk.Tk):
             reglas = [(f"R{r['n']}", r["ast"]) for r in self.base]
             pasos, conocidos, conflicto = motor.encadenar(reglas)
             t.insert("end", "Encadenamiento hacia adelante\n", "etq")
+            t.insert("end", "Se parte de los hechos y se disparan las reglas hasta que ya no se "
+                            "deduce nada nuevo. Orden en que se disparó cada regla:\n\n", "info")
             if not pasos:
                 t.insert("end", "No hay hechos de los que partir.\n")
-            for i, (nombre, f, usados, letra, valor, regla) in enumerate(pasos, start=1):
-                premisa = motor.formato(f) + (f"  con {motor.condicion(usados)}" if usados else "")
-                t.insert("end", f"Paso {i}: [{nombre}] {regla}: {premisa}  ⇒  {letra} = ")
-                t.insert("end", "VERDADERO" if valor else "FALSO", "v" if valor else "f")
-                t.insert("end", f"   ({self.atomos.frases[letra]})\n")
+            for i, paso in enumerate(pasos, start=1):
+                texto, _, regla = motor.explicar_disparo(paso).rpartition("   ")
+                cuerpo, _, resultado = texto.rpartition("→ ")
+                t.insert("end", f"{i}. {cuerpo}→ ")
+                t.insert("end", resultado, "v" if paso[4] else "f")
+                t.insert("end", f"   ({self.atomos.frases[paso[3]]})   ")
+                t.insert("end", regla + "\n", "info")
+            sin_disparar = motor.reglas_sin_disparar(reglas, pasos, conocidos)
+            if sin_disparar:
+                t.insert("end", "\nReglas que no se dispararon\n", "etq")
+                for nombre, f, motivo in sin_disparar:
+                    t.insert("end", f"{nombre}: {motor.formato(f)}   — {motivo}\n", "info")
             t.insert("end", "\nConclusiones\n", "etq")
             formulas = [r["ast"] for r in self.base]
             for letra, frase in self.atomos.items():

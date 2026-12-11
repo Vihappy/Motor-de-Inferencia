@@ -572,6 +572,298 @@ def encadenar(reglas):
     return pasos, conocidos, None
 
 
+def vf(valor):
+    return "V" if valor else "F"
+
+
+def explicar_disparo(paso):
+    """Texto de un paso hacia adelante, p. ej.
+    'R1 se dispara porque p es V → q = V   [Modus ponens]'."""
+    nombre, f, usados, letra, valor, regla = paso
+    if regla == "Hecho":
+        causa = "porque es un hecho"
+    elif usados:
+        causa = "porque " + " y ".join(f"{a} es {vf(v)}" for a, v in usados.items())
+    else:
+        causa = "directamente"
+    return f"{nombre} se dispara {causa} → {letra} = {vf(valor)}   [{regla}]"
+
+
+def reglas_sin_disparar(reglas, pasos, conocidos):
+    """Reglas que no dispararon y por qué: (nombre, fórmula, motivo)."""
+    disparadas = {p[0] for p in pasos}
+    resultado = []
+    for nombre, f in reglas:
+        if nombre in disparadas:
+            continue
+        if evaluar(f, conocidos) is True:
+            motivo = "ya se cumple con lo deducido; no aporta nada nuevo"
+        else:
+            faltan = [a for a in atomos_en(f) if a not in conocidos]
+            motivo = "faltan datos: no se conoce " + ", ".join(faltan)
+        resultado.append((nombre, f, motivo))
+    return resultado
+
+
+# ─────────────────────────── ENCADENAMIENTO HACIA ATRÁS ───────────────────────────
+# Cada regla se pasa a cláusulas (forma normal conjuntiva). Una cláusula
+# (A ∨ B ∨ C) permite concluir A si se demuestran ~B y ~C: así salen el modus
+# ponens (p ⇒ q es ~p ∨ q: para q hace falta p), el modus tollens (para ~p hace
+# falta ~q), el silogismo disyuntivo, etc. Cada literal pendiente es una submeta.
+
+def clausulas(f):
+    """Cláusulas de la fórmula: lista de tuplas de literales (letra, valor)."""
+    clase, partes = descomponer(f)
+    if clase == "literal":
+        return [(literal(f),)]
+    if clase == "alfa":
+        return _sin_repetir([c for p in partes for c in clausulas(p)])
+    izquierda, derecha = ([c for p in rama for c in clausulas(p)] for rama in partes)
+    resultado = []
+    for a in izquierda:
+        for b in derecha:
+            c = a + tuple(l for l in b if l not in a)
+            if not any((letra, not valor) in c for letra, valor in c):   # no tautologías
+                resultado.append(c)
+    return _sin_repetir(resultado)
+
+
+def _sin_repetir(lista):
+    vistos, salida = set(), []
+    for c in lista:
+        if frozenset(c) not in vistos:
+            vistos.add(frozenset(c))
+            salida.append(c)
+    return salida
+
+
+class Demostrador:
+    """Encadenamiento hacia atrás: parte de la META y busca reglas que la
+    concluyan; lo que esas reglas necesitan se vuelve una SUBMETA, hasta llegar
+    a los hechos. Devuelve un árbol con la cadena que lo justifica."""
+
+    LIMITE = 20000   # evita que una base muy grande se quede pensando para siempre
+
+    def __init__(self, reglas):
+        self.reglas = [(nombre, f, clausulas(f)) for nombre, f in reglas]
+        self.demostrados = set()
+        self.llamadas = 0
+
+    def formula(self, g, camino=()):
+        clase, partes = descomponer(g)
+        if clase == "literal":
+            return self.literal(literal(g), camino)
+        if clase == "alfa":
+            if len(partes) == 1:                        # ~~A  =  A
+                return self.formula(partes[0], camino)
+            hijos = []
+            for p in partes:                            # A ∧ B: hay que demostrar todas
+                hijos.append(self.formula(p, camino))
+                if not hijos[-1]["ok"]:
+                    break
+            ok = len(hijos) == len(partes) and all(h["ok"] for h in hijos)
+            return {"tipo": "todas", "formula": g, "ok": ok, "hijos": hijos}
+        hijos = []
+        for rama in partes:                             # A ∨ B: basta con una
+            meta = rama[0]
+            for p in rama[1:]:
+                meta = ("y", meta, p)
+            h = self.formula(meta, camino)
+            if h["ok"]:
+                return {"tipo": "alguna", "formula": g, "ok": True, "hijos": [h]}
+            hijos.append(h)
+        return {"tipo": "alguna", "formula": g, "ok": False, "hijos": hijos}
+
+    def literal(self, lit, camino):
+        nodo = {"tipo": "literal", "lit": lit, "ok": False, "intentos": [], "motivo": ""}
+        if lit in self.demostrados:
+            nodo.update(ok=True, motivo="ya")
+            return nodo
+        if lit in camino:
+            nodo["motivo"] = "ciclo"
+            return nodo
+        self.llamadas += 1
+        if self.llamadas > self.LIMITE:
+            nodo["motivo"] = "limite"
+            return nodo
+        camino = camino + (lit,)
+        for nombre, f, cls in self.reglas:
+            for c in cls:
+                if lit not in c:
+                    continue
+                intento = {"regla": nombre, "formula": f, "ok": True, "submetas": [],
+                           "necesita": [(a, not v) for a, v in c if (a, v) != lit]}
+                for submeta in intento["necesita"]:
+                    intento["submetas"].append(self.literal(submeta, camino))
+                    if not intento["submetas"][-1]["ok"]:
+                        intento["ok"] = False
+                        break
+                if intento["ok"]:
+                    nodo.update(ok=True, intentos=[intento])
+                    self.demostrados.add(lit)
+                    return nodo
+                nodo["intentos"].append(intento)
+        if not nodo["intentos"]:
+            nodo["motivo"] = "sin_reglas"
+        return nodo
+
+
+def demostrar(reglas, meta):
+    """Árbol de la demostración de la meta (fórmula) hacia atrás."""
+    return Demostrador(reglas).formula(meta)
+
+
+RESPUESTAS = {
+    "vacia": "La base de conocimiento está vacía; escribe primero algunas oraciones.",
+    "inconsistente": "La base es inconsistente: de ella se deduce cualquier cosa.",
+    "si": "SÍ. Es VERDADERO: se demuestra con una cadena de reglas.",
+    "no": "NO. Es FALSO: se demuestra lo contrario.",
+    "casos_si": "SÍ. Es VERDADERO, aunque no con una cadena directa de reglas: "
+                "el árbol semántico lo deduce analizando todos los casos.",
+    "casos_no": "NO. Es FALSO, aunque no con una cadena directa de reglas: "
+                "el árbol semántico lo deduce analizando todos los casos.",
+    "nose": "NO SE PUEDE DEMOSTRAR: la base no alcanza para decidirlo (puede ser V o F).",
+}
+
+
+def responder(reglas, meta):
+    """Responde una META con encadenamiento hacia atrás (y el árbol semántico
+    como respaldo). 'reglas' es una lista de (nombre, fórmula). Devuelve un dict:
+    estado (clave de RESPUESTAS), texto, arbol (demostración de la meta o su
+    intento fallido) y contrario (demostración de lo contrario, si la hay)."""
+    r = {"estado": None, "arbol": None, "contrario": None}
+    formulas = [f for _, f in reglas]
+    if not reglas:
+        r["estado"] = "vacia"
+    elif not modelos_de(formulas):
+        r["estado"] = "inconsistente"
+    else:
+        r["arbol"] = demostrar(reglas, meta)
+        if r["arbol"]["ok"]:
+            r["estado"] = "si"
+        else:
+            contrario = demostrar(reglas, neg(meta))
+            if contrario["ok"]:
+                r["estado"], r["contrario"] = "no", contrario
+            else:
+                deduce = se_deduce(formulas, meta)
+                r["estado"] = {True: "casos_si", False: "casos_no", None: "nose"}[deduce]
+    r["texto"] = RESPUESTAS[r["estado"]]
+    return r
+
+
+def texto_literal(lit, atomos):
+    letra, valor = lit
+    return f"{letra} = {vf(valor)}  ({atomos.frases.get(letra, letra)})"
+
+
+def lineas_demostracion(nodo, atomos, nivel=0, salida=None):
+    """El árbol de la demostración como líneas (nivel, texto, estado), con
+    estado 'ok', 'falla' o 'info'. Lo usan la consola y la interfaz."""
+    if salida is None:
+        salida = []
+    if len(salida) > 300:                       # árboles fallidos enormes
+        if salida[-1][1] != "…":
+            salida.append((nivel, "…", "info"))
+        return salida
+    marca = "✓" if nodo["ok"] else "✗"
+    estado = "ok" if nodo["ok"] else "falla"
+
+    if nodo["tipo"] != "literal":
+        como = ("hay que demostrar todas las partes" if nodo["tipo"] == "todas"
+                else "basta con demostrar una opción")
+        salida.append((nivel, f"{marca} {formato(nodo['formula'])}   ({como})", estado))
+        for h in nodo["hijos"]:
+            lineas_demostracion(h, atomos, nivel + 1, salida)
+        return salida
+
+    meta = texto_literal(nodo["lit"], atomos)
+    if nodo["ok"]:
+        if nodo["motivo"] == "ya":
+            salida.append((nivel, f"✓ {meta}   (ya demostrado arriba)", "ok"))
+            return salida
+        intento = nodo["intentos"][0]
+        regla = f"{intento['regla']}: {formato(intento['formula'])}"
+        if not intento["necesita"]:
+            tipo = "HECHO" if es_literal(intento["formula"]) else "lo afirma directamente"
+            salida.append((nivel, f"✓ {meta}   ← {regla}   [{tipo}]", "ok"))
+        else:
+            faltan = ", ".join(f"{a} = {vf(v)}" for a, v in intento["necesita"])
+            salida.append((nivel, f"✓ {meta}   ← {regla}   (submeta: {faltan})", "ok"))
+            for s in intento["submetas"]:
+                lineas_demostracion(s, atomos, nivel + 1, salida)
+        return salida
+
+    motivos = {"ciclo": "ciclo: ya se está buscando más arriba",
+               "sin_reglas": "ninguna regla lo concluye",
+               "limite": "se alcanzó el límite de búsqueda"}
+    extra = f"   ({motivos[nodo['motivo']]})" if nodo["motivo"] else ""
+    salida.append((nivel, f"✗ {meta}{extra}", "falla"))
+    for intento in nodo["intentos"]:
+        faltan = ", ".join(f"{a} = {vf(v)}" for a, v in intento["necesita"])
+        salida.append((nivel + 1, f"· {intento['regla']}: {formato(intento['formula'])}"
+                                  f"   necesita {faltan}", "info"))
+        for s in intento["submetas"]:
+            lineas_demostracion(s, atomos, nivel + 2, salida)
+    return salida
+
+
+def frase_literal(lit, atomos):
+    letra, valor = lit
+    frase = atomos.frases.get(letra, letra)
+    return frase if valor else "no " + frase
+
+
+def cadena_hablada(nodo, atomos, salida=None):
+    """La cadena de la demostración en palabras, de los hechos a la meta."""
+    if salida is None:
+        salida = []
+    if not nodo["ok"]:
+        return salida
+    if nodo["tipo"] != "literal":
+        for h in nodo["hijos"]:
+            cadena_hablada(h, atomos, salida)
+        return salida
+    if nodo["motivo"] == "ya":
+        return salida
+    intento = nodo["intentos"][0]
+    for s in intento["submetas"]:
+        cadena_hablada(s, atomos, salida)
+    frase = frase_literal(nodo["lit"], atomos)
+    numero = intento["regla"].lstrip("R")
+    if not intento["necesita"] and es_literal(intento["formula"]):
+        salida.append(f"{frase} es un hecho")
+    else:
+        salida.append(f"por la regla {numero}, {frase}")
+    return salida
+
+
+def respuesta_hablada(resultado, meta, atomos):
+    """Texto corto para decir en voz la respuesta a una pregunta."""
+    estado = resultado["estado"]
+    if estado == "si":
+        return "Sí. " + "; ".join(cadena_hablada(resultado["arbol"], atomos)) + "."
+    if estado == "no":
+        return "No. " + "; ".join(cadena_hablada(resultado["contrario"], atomos)) + "."
+    habladas = {"vacia": "La base de conocimiento está vacía.",
+                "inconsistente": "La base es inconsistente.",
+                "casos_si": "Sí, analizando todos los casos con el árbol semántico.",
+                "casos_no": "No, analizando todos los casos con el árbol semántico.",
+                "nose": "No se puede demostrar con lo que sé."}
+    return habladas[estado]
+
+
+def resumen_adelante_hablado(reglas, atomos):
+    """Lo que se deduce hacia adelante, dicho en una oración."""
+    pasos, conocidos, conflicto = encadenar(reglas)
+    if conflicto:
+        return "Hay una contradicción en la base."
+    if not pasos:
+        return "No hay hechos de los que partir."
+    deducido = [frase_literal((p[3], p[4]), atomos) for p in pasos]
+    return "Hacia adelante deduje: " + ", ".join(deducido) + "."
+
+
 # ─────────────────────────── PANTALLA ───────────────────────────
 
 def titulo(texto):
@@ -596,8 +888,10 @@ def mostrar_ayuda():
     print("  3. Detecta conectores y átomos, y la agrega a la tabla.")
     print("  4. Escribe 'arbol' para construir el árbol semántico con")
     print("     todas las oraciones y ver qué es verdadero o falso.")
-    print("  5. Termina una oración con '?' para preguntarle a la base,")
-    print("     por ejemplo: ¿el piso está mojado?")
+    print("  5. Termina una oración con '?' para darle una META a la base,")
+    print("     por ejemplo: ¿el piso está mojado?  (encadenamiento hacia atrás)")
+    print("  6. Escribe 'adelante' para ver qué se deduce de los hechos")
+    print("     (encadenamiento hacia adelante) y 'voz' para dictar.")
     print()
     print(titulo("Conectores reconocidos"))
     for simbolo, operacion, _, significado in CONECTORES.values():
@@ -613,7 +907,9 @@ def mostrar_ayuda():
     print()
     print(titulo("Comandos"))
     print("  arbol      → árbol semántico, valores de verdad e inferencia")
-    print("  inferir    → solo el encadenamiento hacia adelante")
+    print("  adelante   → encadenamiento hacia adelante (también: inferir)")
+    print("  atras META → encadenamiento hacia atrás  (igual que «¿META?»)")
+    print("  voz        → dictar por micrófono; la respuesta se dice en voz")
     print("  historial  → ver la tabla acumulada")
     print("  reiniciar  → borrar todas las oraciones")
     print("  ayuda      → ver estas instrucciones")
@@ -765,20 +1061,27 @@ def base_valida(registros):
 def mostrar_inferencia(base, atomos):
     """07 - Encadenamiento hacia adelante y conclusiones de cada átomo."""
     print()
-    print(titulo("07 Inferencia (encadenamiento hacia adelante)"))
+    print(titulo("07 Encadenamiento hacia ADELANTE"))
+    print("  Se parte de los hechos y se disparan las reglas hasta que ya no")
+    print("  se deduce nada nuevo. Orden en que se disparó cada regla:")
+    print()
     formulas = [r["ast"] for r in base]
-    pasos, conocidos, conflicto = encadenar([(f"R{r['n']}", r["ast"]) for r in base])
+    reglas = [(f"R{r['n']}", r["ast"]) for r in base]
+    pasos, conocidos, conflicto = encadenar(reglas)
 
     if not pasos:
         print("  No hay hechos de los que partir: ninguna regla se pudo aplicar.")
-    for i, (nombre, f, usados, letra, valor, regla) in enumerate(pasos, start=1):
-        premisa = formato(f) + (f"  con {condicion(usados)}" if usados else "")
-        print(f"  Paso {i}: [{nombre}] {regla}: {premisa}")
-        print(f"          ⇒  {letra} = {'VERDADERO' if valor else 'FALSO'}"
-              f"   ({atomos.frases[letra]})")
+    for i, paso in enumerate(pasos, start=1):
+        letra = paso[3]
+        print(f"  {i}. {explicar_disparo(paso)}   ({atomos.frases[letra]})")
     if conflicto:
         print(f"  ✗ {conflicto} ya no puede cumplirse con lo deducido: hay contradicción.")
         return
+    sin_disparar = reglas_sin_disparar(reglas, pasos, conocidos)
+    if sin_disparar:
+        print("\n  Reglas que no se dispararon:")
+        for nombre, f, motivo in sin_disparar:
+            print(f"    {nombre}: {formato(f):<12} {motivo}")
 
     print("\n  Conclusiones:")
     filas = []
@@ -859,13 +1162,16 @@ def mostrar_arbol(registros, atomos):
 
 
 def comando_inferir(registros, atomos):
+    """Encadenamiento hacia adelante. Devuelve el resumen para decirlo en voz."""
     base = base_valida(registros)
     if not base:
         print("\n  ⚠ Primero escribe al menos una oración válida.")
-    elif not modelos_de([r["ast"] for r in base]):
+        return "Primero dime al menos una oración."
+    if not modelos_de([r["ast"] for r in base]):
         print("\n  ✗ La base de conocimiento es inconsistente: no se puede inferir.")
-    else:
-        mostrar_inferencia(base, atomos)
+        return "La base es inconsistente."
+    mostrar_inferencia(base, atomos)
+    return resumen_adelante_hablado([(f"R{r['n']}", r["ast"]) for r in base], atomos)
 
 
 def es_pregunta(entrada):
@@ -873,37 +1179,118 @@ def es_pregunta(entrada):
 
 
 def consultar(pregunta, registros, atomos):
-    """Responde una pregunta con la base de conocimiento (no la agrega)."""
+    """Responde una pregunta (META) con encadenamiento hacia atrás; no la agrega
+    a la base. Devuelve el texto para decirlo en voz (o None si hubo error)."""
     tokens, avisos = tokenizar(pregunta)
     print()
-    print(titulo("Pregunta"))
+    print(titulo("Meta (encadenamiento hacia ATRÁS)"))
     copia = atomos.copia()   # los átomos nuevos de la pregunta no se guardan
     try:
         f = parsear(tokens, copia)
     except ValueError as error:
         print("  ⚠ No se pudo construir la fórmula:", error)
-        return
+        return None
     for aviso in avisos:
         print("  ⚠", aviso)
     for letra in atomos_en(f):
         nuevo = "" if letra in atomos.frases else "   (no aparece en la base)"
         print(f"  Átomo {letra:<3}  : {copia.frases[letra]}{nuevo}")
-    print("  Fórmula    :", formato(f))
+    print("  Meta       :", formato(f))
 
-    base = [r["ast"] for r in base_valida(registros)]
-    if not base:
-        print("  ⚠ La base de conocimiento está vacía; escribe primero algunas oraciones.")
-        return
-    if not modelos_de(base):
-        print("  ✗ La base es inconsistente: de ella se deduce cualquier cosa.")
-        return
-    r = se_deduce(base, f)
-    if r is True:
-        print("  ✓ SÍ. Es VERDADERO: se deduce de la base de conocimiento.")
-    elif r is False:
-        print("  ✗ NO. Es FALSO: la base de conocimiento implica lo contrario.")
-    else:
-        print("  ? NO SE SABE: la base no alcanza para decidirlo (puede ser V o F).")
+    reglas = [(f"R{r['n']}", r["ast"]) for r in base_valida(registros)]
+    resultado = responder(reglas, f)
+    if resultado["arbol"] is not None:
+        print("\n  Se busca una regla que concluya la meta; lo que esa regla")
+        print("  necesita se vuelve una submeta, hasta llegar a los hechos:\n")
+        for nivel, texto, _ in lineas_demostracion(resultado["arbol"], copia):
+            print("    " + "   " * nivel + texto)
+        if resultado["contrario"] is not None:
+            print("\n  En cambio, lo contrario sí se demuestra:\n")
+            for nivel, texto, _ in lineas_demostracion(resultado["contrario"], copia):
+                print("    " + "   " * nivel + texto)
+    marca = {"si": "✓", "casos_si": "✓", "no": "✗", "casos_no": "✗"}.get(resultado["estado"], "?")
+    if resultado["estado"] in ("vacia", "inconsistente"):
+        marca = "⚠"
+    print(f"\n  {marca} {resultado['texto']}")
+    return respuesta_hablada(resultado, f, copia)
+
+
+COMANDOS_META = ("atras ", "meta ")      # "atras voy a trabajar" = "¿voy a trabajar?"
+
+
+def ejecutar(entrada, registros, atomos):
+    """Procesa lo que escribió (o dictó) el usuario. Devuelve (seguir, respuesta),
+    donde respuesta es un texto corto para decirlo en voz, o None."""
+    comando = sin_acentos(entrada.lower()).strip()
+    if comando == "salir":
+        return False, None
+    if comando == "ayuda":
+        mostrar_ayuda()
+        return True, None
+    if comando == "historial":
+        mostrar_historial(registros)
+        return True, None
+    if comando == "arbol":
+        mostrar_arbol(registros, atomos)
+        return True, None
+    if comando in ("inferir", "adelante"):
+        return True, comando_inferir(registros, atomos)
+    if comando == "reiniciar":
+        registros.clear()
+        atomos.clear()
+        print("  ✓ Se borraron todas las oraciones y átomos.")
+        return True, "Borré todas las oraciones."
+    for prefijo in COMANDOS_META:
+        if comando.startswith(prefijo):
+            entrada = entrada.strip()[len(prefijo):].strip() + "?"
+            break
+    if not tokenizar(entrada)[0]:
+        print("  ⚠ Escribe una oración para analizar.")
+        return True, None
+    if es_pregunta(entrada):
+        return True, consultar(entrada, registros, atomos)
+
+    reg = analizar(entrada, atomos, len(registros) + 1)
+    if reg["error"]:
+        # En la consola no hay forma de quitarla después: no se guarda
+        print("  La oración no se agregó; corrígela y vuelve a escribirla.")
+        return True, "No entendí la oración: " + reg["error"]
+    registros.append(reg)
+    mostrar_historial(registros)
+    print("\n  Tip: 'arbol' muestra el árbol semántico; 'adelante' lo que se deduce.")
+    tipo = "el hecho" if es_literal(reg["ast"]) else "la regla"
+    return True, f"Agregué {tipo} R{reg['n']}: {reg['oracion']}."
+
+
+def dictar(registros, atomos):
+    """Escucha una oración, pregunta o comando por el micrófono y responde en voz."""
+    try:
+        import voz
+    except ImportError:
+        print("  ⚠ No se encontró voz.py junto a este archivo.")
+        return True
+    ok, motivo = voz.disponible()
+    if not ok:
+        print("  ⚠", motivo)
+        return True
+    print("  🎤 Habla ahora… Las reglas se dictan con «si … entonces …» (al hablar")
+    print("     no hay comas). Para una meta di «pregunta …», ej.: «pregunta si me resbalo».")
+    try:
+        texto = voz.escuchar(al_oir=lambda: print("  … escuchando"))
+    except voz.ErrorVoz as error:
+        print("  ⚠", error)
+        voz.hablar_ahora(str(error).split("(")[0])
+        return True
+    tipo, contenido = voz.interpretar_dictado(texto, atomos.frases.values())
+    print(f"  🗣 Entendí: «{texto}»" + ("" if tipo == "oracion" else f"   → {tipo}: {contenido}"))
+    seguir, respuesta = ejecutar(contenido, registros, atomos)
+    if respuesta:
+        print(f"  🔊 {respuesta}")
+        try:
+            voz.hablar_ahora(respuesta)
+        except Exception as error:
+            print("  ⚠ No se pudo hablar:", error)
+    return seguir
 
 
 def main():
@@ -917,42 +1304,12 @@ def main():
         except (EOFError, KeyboardInterrupt):
             print()
             break
-
-        comando = sin_acentos(entrada.lower())
-        if comando == "salir":
+        if sin_acentos(entrada.lower()) == "voz":
+            seguir = dictar(registros, atomos)
+        else:
+            seguir, _ = ejecutar(entrada, registros, atomos)
+        if not seguir:
             break
-        if comando == "ayuda":
-            mostrar_ayuda()
-            continue
-        if comando == "historial":
-            mostrar_historial(registros)
-            continue
-        if comando == "arbol":
-            mostrar_arbol(registros, atomos)
-            continue
-        if comando == "inferir":
-            comando_inferir(registros, atomos)
-            continue
-        if comando == "reiniciar":
-            registros.clear()
-            atomos.clear()
-            print("  ✓ Se borraron todas las oraciones y átomos.")
-            continue
-        if not tokenizar(entrada)[0]:
-            print("  ⚠ Escribe una oración para analizar.")
-            continue
-        if es_pregunta(entrada):
-            consultar(entrada, registros, atomos)
-            continue
-
-        reg = analizar(entrada, atomos, len(registros) + 1)
-        if reg["error"]:
-            # En la consola no hay forma de quitarla después: no se guarda
-            print("  La oración no se agregó; corrígela y vuelve a escribirla.")
-            continue
-        registros.append(reg)
-        mostrar_historial(registros)
-        print("\n  Tip: escribe 'arbol' para ver el árbol semántico.")
 
     print("\nResumen final")
     mostrar_historial(registros)

@@ -12,13 +12,28 @@ Se puede usar de dos formas:
 |---|---|
 | `Motor Inferencia.py` | El motor y su versión de **consola** |
 | `Interfaz.py` | **Interfaz gráfica** (ventana) que usa el mismo motor |
+| `voz.py` | **Interfaz de voz**: dictar por micrófono y escuchar las respuestas |
+| `requirements.txt` | Paquetes de voz |
+
+> **3er parcial** (rama `3er-parcial`): encadenamiento **hacia adelante** con el orden en
+> que se dispara cada regla, encadenamiento **hacia atrás** a partir de una META y
+> **interfaz de voz**. Ver [Extensiones del 3er parcial](#extensiones-del-3er-parcial).
 
 ---
 
 ## Requisitos
 
 - **Python 3.8 o superior**.
-- No necesita instalar librerías: solo usa la biblioteca estándar (`tkinter` ya viene incluido con Python en Windows).
+- El motor no necesita librerías: solo usa la biblioteca estándar (`tkinter` ya viene incluido con Python en Windows).
+- La **voz** es opcional y necesita estos paquetes (si faltan, todo lo demás funciona igual):
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+  - `SpeechRecognition` pasa la voz a texto con el servicio gratuito de Google (**necesita internet**).
+  - `sounddevice` graba el micrófono. Se usa en lugar de PyAudio porque PyAudio no tiene versión para Python 3.15.
+  - `pyttsx3` **2.91** lee las respuestas con las voces de Windows. La 2.99 se queda colgada al hablar por segunda vez.
 
 ## Cómo ejecutarlo
 
@@ -75,7 +90,7 @@ python "Motor Inferencia.py"
    - Una rama con **X y ~X** se **cierra ✗**; las que quedan **abiertas ✓** son los modelos.
 6. **Resultado:** si hay al menos una rama abierta la base es **SATISFACIBLE**; si todas se cierran es **INCONSISTENTE**.
 7. **Inferencia (encadenamiento hacia adelante):** parte de los hechos y aplica *modus ponens*, *modus tollens*, *silogismo disyuntivo*, *simplificación*, etc., mostrando cada paso. Lo que no se alcanza paso a paso se completa con el árbol semántico.
-8. **Preguntas:** una oración que termina en `?` (o empieza con `¿`) no se agrega a la base; se responde **SÍ**, **NO** o **NO SE SABE** según lo que se deduce.
+8. **Preguntas (metas):** una oración que termina en `?` (o empieza con `¿`) no se agrega a la base; se responde con **encadenamiento hacia atrás**: **SÍ**, **NO** o **NO SE PUEDE DEMOSTRAR**.
 
 ---
 
@@ -89,14 +104,18 @@ Al escribir una oración y presionar **Enter**, la ventana muestra:
 - **Árbol semántico** dibujado: ramas cerradas en rojo ✗ (con el motivo) y abiertas en verde ✓, numeradas. Tiene desplazamiento y botones **A− / A+** para el tamaño.
 - **Resultado:** total de ramas, abiertas y cerradas, y el veredicto. Pestañas de **Ramas** (camino y estado de cada una), **Modelos** (valores V/F por rama abierta) e **Inferencia paso a paso**.
 
-Botones: **Analizar**, **Quitar seleccionada**, **Reiniciar** y **Cargar ejemplo**.
+- Pestañas **Hacia adelante ⟶** (orden en que se dispara cada regla) y **Hacia atrás ⟵** (la meta con sus submetas).
+
+Botones: **Analizar**, **Demostrar meta ⟵** (toma lo escrito como meta aunque no lleve `?`), **🎤 Dictar**, la casilla **🔊 Responder en voz**, **Quitar seleccionada**, **Reiniciar** y **Cargar ejemplo**.
 
 ## Comandos de la consola
 
 | Comando | Acción |
 |---|---|
 | `arbol` | Base de conocimiento, árbol semántico, resultado e inferencia |
-| `inferir` | Solo el encadenamiento hacia adelante |
+| `adelante` | Encadenamiento hacia adelante (también `inferir`) |
+| `atras META` | Encadenamiento hacia atrás; igual que escribir `¿META?` |
+| `voz` | Dictar una oración, meta o comando; la respuesta se dice en voz |
 | `historial` | Tabla acumulada de oraciones |
 | `reiniciar` | Borra todas las oraciones y átomos |
 | `ayuda` | Muestra las instrucciones |
@@ -150,9 +169,75 @@ Pregunta `¿me resbalo?` → **SÍ, es verdadero**. Si además se agrega `el pis
 
 ---
 
+## Extensiones del 3er parcial
+
+### 1. Encadenamiento hacia ADELANTE
+
+A partir de los **hechos**, se recorren las reglas una y otra vez; cada vez que una regla
+permite fijar el valor de un átomo, **se dispara**. Se repite hasta que ya no se deduce nada
+nuevo, y se muestra el orden:
+
+```
+1. R2 se dispara porque es un hecho → p = V   [Hecho]           (llueve)
+2. R1 se dispara porque p es V → q = V        [Modus ponens]    (el piso está mojado)
+3. R3 se dispara porque q es V → r = V        [Modus ponens]    (me resbalo)
+4. R5 se dispara porque r es V → t = F        [Modus ponens]    (voy a trabajar)
+
+Reglas que no se dispararon:
+  R4: p ∨ s   ya se cumple con lo deducido; no aporta nada nuevo
+```
+
+Además de *modus ponens* reconoce *modus tollens*, *silogismo disyuntivo*, *simplificación*,
+bicondicional y disyunción exclusiva. Consola: `adelante`. Ventana: pestaña **Hacia adelante**.
+
+### 2. Encadenamiento hacia ATRÁS
+
+El usuario da una **META** (`¿voy a trabajar?`). El sistema busca una regla que la concluya;
+lo que esa regla necesita se vuelve una **submeta**, y así hasta llegar a los hechos:
+
+```
+Meta: ¿me resbalo?   r
+
+✓ r = V  (me resbalo)   ← R3: q ⇒ r   (submeta: q = V)
+   ✓ q = V  (el piso está mojado)   ← R1: p ⇒ q   (submeta: p = V)
+      ✓ p = V  (llueve)   ← R2: p   [HECHO]
+
+✓ SÍ. Es VERDADERO: se demuestra con una cadena de reglas.
+```
+
+- Cada regla se pasa a **cláusulas**. Por ejemplo, `p ⇒ q` es `~p ∨ q`: para demostrar `q` hace falta `p` (*modus ponens*), y para demostrar `~p` hace falta `~q` (*modus tollens*).
+- Si la meta no se demuestra, se intenta demostrar **lo contrario**. Con la regla `si me resbalo, no voy a trabajar`, la meta `¿voy a trabajar?` se responde **NO** y se muestra la cadena que lo justifica.
+- Si no hay cadena, se muestran los intentos fallidos (✗) y por qué fallaron.
+- Las metas compuestas también funcionan: `¿llueve y me resbalo?` exige demostrar las dos partes, y `¿llueve o nieva?` basta con una.
+- Hay casos que se deducen **por casos** y no con una cadena, por ejemplo `p ∨ q`, `p ⇒ r`, `q ⇒ r` ⊢ `r`. Ahí lo confirma el árbol semántico y la respuesta lo dice.
+- Se detectan los ciclos (`p ⇒ q`, `q ⇒ p`) para no buscar sin fin.
+
+Consola: `¿META?` o `atras META`. Ventana: escribir `¿META?` o usar **Demostrar meta ⟵**; la cadena aparece en la pestaña **Hacia atrás**.
+
+### 3. Interfaz de VOZ
+
+- **Ventana:** botón **🎤 Dictar**. Escucha en segundo plano y la ventana no se congela. Con **🔊 Responder en voz** activado, dice la respuesta.
+- **Consola:** comando `voz`.
+
+| Lo que se dice | Qué hace |
+|---|---|
+| `si llueve entonces el piso está mojado` | Agrega la regla y lo confirma en voz |
+| `llueve` | Agrega el hecho |
+| `pregunta si me resbalo` (o `pregúntame …`, `meta …`, `demuestra que …`) | Meta: encadenamiento hacia atrás |
+| `hacia adelante` | Dice todo lo que se deduce de los hechos |
+| `reiniciar` | Borra la base |
+
+Respuesta hablada de una meta, de los hechos a la conclusión:
+
+> "Sí. Llueve es un hecho; por la regla 1, el piso está mojado; por la regla 3, me resbalo."
+
+Al hablar no se dicen comas, así que las reglas se dictan con **«entonces»**: `si llueve entonces me mojo`.
+Para preguntar se empieza con **«pregunta»**, porque en voz no hay signos `¿?`.
+
 ## Limitaciones conocidas
 
 - Sujetos compuestos con sustantivos comunes (`padre e hijo trabajan`) se dividen en dos átomos; usa comillas para mantenerlos juntos.
 - Como la primera palabra siempre lleva mayúscula, `Llueve y Pedro corre` se toma como dos nombres propios; usa coma: `Llueve, y Pedro corre`.
 - `si p q` sin coma ni "entonces" se marca como error, porque no se sabe dónde termina la condición.
 - El árbol semántico crece de forma exponencial con muchas disyunciones o condicionales.
+- El reconocimiento de voz necesita internet, porque usa el servicio gratuito de Google.
